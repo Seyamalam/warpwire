@@ -15,7 +15,7 @@
 - [x] implement OpenSession, CloseSession, GetStorageIDs;
 - [ ] implement GetDeviceInfo decoding;
 - [x] implement object handle enumeration and compact object metadata;
-- [ ] implement GetObject and SendObject streaming shape;
+- [x] implement GetObject and SendObject streaming shape;
 - [ ] benchmark codec allocation behavior.
 
 ## Phase 2 — macOS USB transport
@@ -26,7 +26,7 @@
 - [x] claim interface and discover bulk endpoints;
 - [ ] discover and use the interrupt/event endpoint;
 - [x] implement synchronous transfer primitives first;
-- [ ] move USB work onto a worker completion model so the UI thread never waits;
+- [x] move USB work onto a worker completion model so the UI thread never waits;
 - [ ] implement reset/cancel/disconnect recovery.
 
 ## Phase 3 — thin vertical slice
@@ -36,8 +36,8 @@
 - [x] read storage identifiers;
 - [ ] read device identity and storage descriptions;
 - [x] list root objects;
-- [ ] download one file;
-- [ ] upload one file;
+- [x] implement one-file download;
+- [x] implement one-file upload;
 - [ ] verify clean reconnect behavior.
 
 ## Phase 4 — native interface

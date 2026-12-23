@@ -14,3 +14,126 @@ test "formats byte counts into compact binary units" {
     assert format_size(2048u64) == "2 KiB"
     assert format_size(3u64 * 1024u64 * 1024u64) == "3 MiB"
 }
+
+fn test_response_bytes(code: u16, tx: u32, params: [u32]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(12u64 + params.len() * 4u64)
+    out.push_u32_le(12u32 + params.len().to_u32() * 4u32)
+    out.push_u16_le(warpwire.mtp.container_response)
+    out.push_u16_le(code)
+    out.push_u32_le(tx)
+    for x in params { out.push_u32_le(x) }
+    out.into_vec()
+}
+
+fn test_data_bytes(code: u16, tx: u32, payload: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(12u64 + payload.len())
+    out.push_u32_le(12u32 + payload.len().to_u32())
+    out.push_u16_le(warpwire.mtp.container_data)
+    out.push_u16_le(code)
+    out.push_u32_le(tx)
+    out.push_bytes(payload)
+    out.into_vec()
+}
+
+priv struct CoreLinkState {
+    reads: Vec<Vec<u8>>
+    pending: Vec<u8> = []
+    written: Vec<Vec<u8>> = []
+}
+
+priv layer CoreScriptedLink(state: std.sync.Shared<std.sync.Mutex<CoreLinkState>>): warpwire.usb.Link {
+    fn write(bytes: [u8]) fails { warpwire.usb.Error } {
+        std.sync.Shared.with_mutex<CoreLinkState, ()>(state, |mut st: CoreLinkState| {
+            st.written.push(std.slice.to_vec(bytes))
+        })
+    }
+
+    fn read(max: u64) -> Vec<u8> fails { warpwire.usb.Error } {
+        let out = std.sync.Shared.with_mutex<CoreLinkState, Vec<u8>>(state, |mut st: CoreLinkState| -> Vec<u8> {
+            while st.pending.len() < max && !st.reads.is_empty() {
+                let chunk = st.reads.pop() ?? Vec.new<u8>()
+                for b in chunk { st.pending.push(b) }
+            }
+            let n = std.num.min(max, st.pending.len())
+            let out: Vec<u8> = []
+            let keep: Vec<u8> = []
+            for i in 0..st.pending.len() {
+                if i < n { out.push(st.pending[i]) } else { keep.push(st.pending[i]) }
+            }
+            st.pending = move keep
+            out
+        })
+        if out.is_empty() { fail warpwire.usb.Error.Closed }
+        out
+    }
+
+    fn cancel() fails { warpwire.usb.Error } {}
+}
+
+test "pull object streams an MTP payload into a local file" {
+    let payload = std.bytes.of_str("downloaded bytes")
+    let data = test_data_bytes(warpwire.mtp.op_get_object, 5u32, payload.view_of())
+    let done = test_response_bytes(warpwire.mtp.response_ok, 5u32, [])
+    let state = std.sync.Shared.new_mutex<CoreLinkState>(CoreLinkState { reads: [done, data] })
+    defer std.sync.Shared.release_mutex<CoreLinkState>(move state)
+    provide { std.sys.MemFs } {
+        provide { CoreScriptedLink(state) } {
+            let bytes = pull_object(5u32, 0x99u32, "/out.bin")?
+            assert bytes == payload.len()
+            assert std.sys.Fs.read("/out.bin")? == payload
+        }
+    }
+}
+
+test "push object sends object info then streams local file bytes" {
+    let payload = std.bytes.of_str("upload these bytes")
+    let info_done = test_response_bytes(warpwire.mtp.response_ok, 20u32, [0x00010001u32, 0xffffffffu32, 0x88u32])
+    let object_done = test_response_bytes(warpwire.mtp.response_ok, 21u32, [])
+    let state = std.sync.Shared.new_mutex<CoreLinkState>(CoreLinkState { reads: [object_done, info_done] })
+    defer std.sync.Shared.release_mutex<CoreLinkState>(move state)
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/in.txt", payload)?
+        provide { CoreScriptedLink(state) } {
+            let handle = push_object(20u32, 0x00010001u32, 0xffffffffu32, "/in.txt", "in.txt")?
+            assert handle == 0x88u32
+        }
+        let write_count = std.sync.Shared.with_mutex<CoreLinkState, u64>(state, |mut st: CoreLinkState| -> u64 { st.written.len() })
+        assert write_count == 5u64
+        let matches = std.sync.Shared.with_mutex<CoreLinkState, bool>(state, |mut st: CoreLinkState| -> bool {
+            if st.written.len() != 5u64 { return false }
+            let info_command = st.written[0].view_of()
+            let object_command = st.written[2].view_of()
+            let object_head = st.written[3].view_of()
+            let object_payload = st.written[4].view_of()
+            std.bytes.load_u16_le(info_command, 6) == warpwire.mtp.op_send_object_info &&
+                std.bytes.load_u16_le(object_command, 6) == warpwire.mtp.op_send_object &&
+                std.bytes.load_u32_le(object_command, 8) == 21u32 &&
+                std.bytes.load_u32_le(object_head, 0) == 12u32 + payload.len().to_u32() &&
+                object_payload == payload.view_of()
+        })
+        assert matches
+    }
+}
+
+test "safe filenames strip path separators and never become empty" {
+    assert safe_filename("DCIM/camera") == "DCIM_camera"
+    assert safe_filename("a\\b") == "a_b"
+    assert safe_filename("") == "object"
+}
+
+test "pull progress reports cumulative written bytes" {
+    let payload = std.bytes.of_str("progress bytes")
+    let data = test_data_bytes(warpwire.mtp.op_get_object, 6u32, payload.view_of())
+    let done = test_response_bytes(warpwire.mtp.response_ok, 6u32, [])
+    let state = std.sync.Shared.new_mutex<CoreLinkState>(CoreLinkState { reads: [done, data] })
+    defer std.sync.Shared.release_mutex<CoreLinkState>(move state)
+    provide { std.sys.MemFs } {
+        provide { CoreScriptedLink(state) } {
+            let events: Vec<u64> = []
+            let bytes = pull_object_progress(6u32, 0x99u32, "/progress.bin", |n: u64| -> () { events.push(n) })?
+            assert bytes == payload.len()
+            assert events.len() == 1u64
+            assert events[0] == payload.len()
+        }
+    }
+}

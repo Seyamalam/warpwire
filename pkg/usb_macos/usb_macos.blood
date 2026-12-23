@@ -10,7 +10,7 @@ priv const DEFAULT_TIMEOUT_MS: u32 = 5000u32
 /// Low-level Apple IOKit ABI. This is deliberately synchronous and narrow: the
 /// transport core chooses which worker thread owns it, while endpoint claiming,
 /// timeout handling, stall reporting, and pipe cancellation stay in native code.
-pub extern service Shim {
+pub shareable extern service Shim {
     @target(os = "macos")
     fn version() -> u32 = "warpwire_usb_shim_version"
 

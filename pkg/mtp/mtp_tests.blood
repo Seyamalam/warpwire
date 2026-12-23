@@ -71,24 +71,36 @@ fn u32_list_payload(xs: [u32]) -> Vec<u8> {
 
 priv struct ScriptState {
     reads: Vec<Vec<u8>>
+    pending: Vec<u8> = []
     writes: u64 = 0u64
+    written: Vec<Vec<u8>> = []
 }
 
 priv layer ScriptedLink(state: std.sync.Shared<std.sync.Mutex<ScriptState>>): warpwire.usb.Link {
-    fn write(_bytes: [u8]) fails { warpwire.usb.Error } {
+    fn write(bytes: [u8]) fails { warpwire.usb.Error } {
         std.sync.Shared.with_mutex<ScriptState, ()>(state, |mut st: ScriptState| {
             st.writes += 1u64
+            st.written.push(std.slice.to_vec(bytes))
         })
     }
 
-    fn read(_max: u64) -> Vec<u8> fails { warpwire.usb.Error } {
-        let popped: Option<Vec<u8>> = std.sync.Shared.with_mutex<ScriptState, Option<Vec<u8>>>(state, |mut st: ScriptState| -> Option<Vec<u8>> {
-            if st.reads.is_empty() { .None } else { .Some(st.reads.pop() ?? Vec.new<u8>()) }
+    fn read(max: u64) -> Vec<u8> fails { warpwire.usb.Error } {
+        let out = std.sync.Shared.with_mutex<ScriptState, Vec<u8>>(state, |mut st: ScriptState| -> Vec<u8> {
+            while st.pending.len() < max && !st.reads.is_empty() {
+                let chunk = st.reads.pop() ?? Vec.new<u8>()
+                for b in chunk { st.pending.push(b) }
+            }
+            let n = std.num.min(max, st.pending.len())
+            let out: Vec<u8> = []
+            let keep: Vec<u8> = []
+            for i in 0..st.pending.len() {
+                if i < n { out.push(st.pending[i]) } else { keep.push(st.pending[i]) }
+            }
+            st.pending = move keep
+            out
         })
-        match move popped {
-            .Some(bytes) => bytes,
-            .None => fail warpwire.usb.Error.Closed,
-        }
+        if out.is_empty() { fail warpwire.usb.Error.Closed }
+        out
     }
 
     fn cancel() fails { warpwire.usb.Error } {}
@@ -169,4 +181,115 @@ test "decodes object info through the data phase" {
         assert info.filename == "DCIM"
         assert info.is_dir()
     }
+}
+
+test "reassembles a split object data container" {
+    let payload = std.bytes.of_str("warpwire-split-object")
+    let container = data_bytes(op_get_object, 8, payload.view_of())
+    let first = container.slice(0u64, 5u64)
+    let second = container.slice(5u64, 17u64)
+    let third = container.slice(17u64, container.len())
+    let done = response_bytes(response_ok, 8, [])
+    let state = std.sync.Shared.new_mutex<ScriptState>(ScriptState { reads: [done, third, second, first] })
+    defer std.sync.Shared.release_mutex<ScriptState>(move state)
+    provide { ScriptedLink(state) } {
+        let object = get_object(8, 0x42u32)?
+        assert object == payload
+    }
+}
+
+test "writes send-object command, data, and validates the response" {
+    let payload = std.bytes.of_str("small upload")
+    let done = response_bytes(response_ok, 9, [])
+    let state = std.sync.Shared.new_mutex<ScriptState>(ScriptState { reads: [done] })
+    defer std.sync.Shared.release_mutex<ScriptState>(move state)
+    provide { ScriptedLink(state) } {
+        send_object(9, payload.view_of())?
+    }
+    let writes = std.sync.Shared.with_mutex<ScriptState, u64>(state, |mut st: ScriptState| -> u64 { st.writes })
+    assert writes == 2u64
+    let seen = std.sync.Shared.with_mutex<ScriptState, bool>(state, |mut st: ScriptState| -> bool {
+        if st.written.len() != 2u64 { return false }
+        let command = st.written[0].view_of()
+        let data = st.written[1].view_of()
+        std.bytes.load_u16_le(command, 4) == container_command &&
+            std.bytes.load_u16_le(command, 6) == op_send_object &&
+            std.bytes.load_u16_le(data, 4) == container_data &&
+            std.bytes.load_u16_le(data, 6) == op_send_object &&
+            std.bytes.load_u32_le(data, 0) == 12u32 + payload.len().to_u32()
+    })
+    assert seen
+}
+
+test "sends object info and decodes the allocated object handle" {
+    let info = ObjectInfo {
+        storage: 0x00010001u32
+        format: object_format_undefined
+        compressed_size: payload_size_for_test()
+        parent: 0xffffffffu32
+        association_type: 0u16
+        filename: "note.txt"
+        capture_date: ""
+        modified_date: "20260102T000000"
+    }
+    let done = response_bytes(response_ok, 10, [0x00010001u32, 0xffffffffu32, 0x77u32])
+    let state = std.sync.Shared.new_mutex<ScriptState>(ScriptState { reads: [done] })
+    defer std.sync.Shared.release_mutex<ScriptState>(move state)
+    provide { ScriptedLink(state) } {
+        let allocated = send_object_info(10, 0x00010001u32, 0xffffffffu32, info)?
+        assert allocated.handle == 0x77u32
+        assert allocated.storage == 0x00010001u32
+    }
+}
+
+fn payload_size_for_test() -> u32 { 12u32 }
+
+test "streams object payload chunks without buffering in the protocol layer" {
+    let payload = std.bytes.of_str("streamed-object-payload")
+    let data = data_bytes(op_get_object, 11, payload.view_of())
+    let done = response_bytes(response_ok, 11, [])
+    let state = std.sync.Shared.new_mutex<ScriptState>(ScriptState { reads: [done, data] })
+    defer std.sync.Shared.release_mutex<ScriptState>(move state)
+    provide { ScriptedLink(state) } {
+        let collected = std.bytes.Bytes.with_capacity(payload.len())
+        let calls: u64 = 0u64
+        let bytes = get_object_stream(11, 0x42u32, |chunk: [u8]| -> () {
+            calls += 1u64
+            collected.push_bytes(chunk)
+        })?
+        assert bytes == payload.len()
+        assert calls == 1u64
+        assert collected.into_vec() == payload
+    }
+}
+
+test "streams send-object payload through a reusable producer buffer" {
+    let payload = std.bytes.of_str("stream this upload in pieces")
+    let done = response_bytes(response_ok, 12, [])
+    let state = std.sync.Shared.new_mutex<ScriptState>(ScriptState { reads: [done] })
+    defer std.sync.Shared.release_mutex<ScriptState>(move state)
+    provide { ScriptedLink(state) } {
+        let pos: u64 = 0u64
+        send_object_stream(12, payload.len(), |mut buf: std.bytes.Bytes| -> bool {
+            if pos >= payload.len() { return false }
+            let n = std.num.min(5u64, payload.len() - pos)
+            for i in 0..n { buf.push_byte(payload[pos + i]) }
+            pos += n
+            true
+        })?
+    }
+    let seen = std.sync.Shared.with_mutex<ScriptState, bool>(state, |mut st: ScriptState| -> bool {
+        if st.written.len() < 3u64 { return false }
+        let command = st.written[0].view_of()
+        let head = st.written[1].view_of()
+        if std.bytes.load_u16_le(command, 4) != container_command { return false }
+        if std.bytes.load_u16_le(head, 4) != container_data { return false }
+        if std.bytes.load_u32_le(head, 0) != 12u32 + payload.len().to_u32() { return false }
+        let assembled = std.bytes.Bytes.with_capacity(payload.len())
+        for i in 2..st.written.len() {
+            assembled.push_bytes(st.written[i].view_of())
+        }
+        assembled.into_vec() == payload
+    })
+    assert seen
 }

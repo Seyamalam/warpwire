@@ -10,6 +10,10 @@ pub const op_close_session: u16 = 0x1003u16
 pub const op_get_device_info: u16 = 0x1001u16
 pub const op_get_storage_ids: u16 = 0x1004u16
 pub const op_get_object_handles: u16 = 0x1007u16
+pub const op_get_object_info: u16 = 0x1008u16
+pub const op_get_object: u16 = 0x1009u16
+pub const op_send_object_info: u16 = 0x100cu16
+pub const op_send_object: u16 = 0x100du16
 
 pub const response_ok: u16 = 0x2001u16
 
@@ -78,28 +82,66 @@ pub fn decode_response(bytes: [u8]) -> Response fails { Error } {
 /// response container, and require the same transaction id plus `response_ok`.
 pub fn transact(code: u16, tx: u32, params: [u32]) -> Response needs { warpwire.usb.Link } fails { Error } {
     let command = encode_command(code, tx, params)
-    try {
-        warpwire.usb.Link.write(command.view_of())?
-    } catch {
-        _ => fail Error.Transport,
-    }
-    let raw = try {
-        warpwire.usb.Link.read(4096)?
-    } catch {
-        _ => fail Error.Transport,
-    }
+    write_link(command.view_of())?
+    let raw = read_container()?
     let r = decode_response(raw.view_of())?
     if r.tx != tx { fail Error.BadType }
     if r.code != response_ok { fail Error.OperationFailed { code: r.code } }
     r
 }
 
-fn read_link() -> Vec<u8> needs { warpwire.usb.Link } fails { Error } {
+fn read_link(max: u64) -> Vec<u8> needs { warpwire.usb.Link } fails { Error } {
     try {
-        warpwire.usb.Link.read(1024 * 1024)?
+        warpwire.usb.Link.read(max)?
     } catch {
         _ => fail Error.Transport,
     }
+}
+
+fn write_link(bytes: [u8]) needs { warpwire.usb.Link } fails { Error } {
+    try {
+        warpwire.usb.Link.write(bytes)?
+    } catch {
+        _ => fail Error.Transport,
+    }
+}
+
+fn read_exact_amount(wanted: u64) -> Vec<u8> needs { warpwire.usb.Link } fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(wanted)
+    while out.len() < wanted {
+        let chunk = read_link(wanted - out.len())?
+        if chunk.is_empty() { fail Error.Transport }
+        if out.is_empty() && chunk.len() == wanted { return chunk }
+        out.push_bytes(chunk.view_of())
+    }
+    out.into_vec()
+}
+
+fn container_head_exact(bytes: [u8]) -> ContainerHead fails { Error } {
+    if bytes.len() != 12u64 { fail Error.ShortContainer }
+    let len = std.bytes.load_u32_le(bytes, 0u64)
+    if len < 12u32 { fail Error.BadLength }
+    ContainerHead {
+        len,
+        kind: std.bytes.load_u16_le(bytes, 4u64),
+        code: std.bytes.load_u16_le(bytes, 6u64),
+        tx: std.bytes.load_u32_le(bytes, 8u64),
+    }
+}
+
+/// Reads exactly one container, reassembling short USB reads. Bulk endpoints are a
+/// byte stream from the initiator's perspective, so a large data container is not
+/// guaranteed to arrive in a single adapter read.
+fn read_container() -> Vec<u8> needs { warpwire.usb.Link } fails { Error } {
+    let head_bytes = read_exact_amount(12u64)?
+    let head = container_head_exact(head_bytes.view_of())?
+    let out = std.bytes.Bytes.with_capacity(head.len.to_u64())
+    out.push_bytes(head_bytes.view_of())
+    if head.len > 12u32 {
+        let rest = read_exact_amount(head.len.to_u64() - 12u64)?
+        out.push_bytes(rest.view_of())
+    }
+    out.into_vec()
 }
 
 fn validate_response(raw: [u8], tx: u32) -> Response fails { Error } {
@@ -113,13 +155,9 @@ fn validate_response(raw: [u8], tx: u32) -> Response fails { Error } {
 /// container header. The first reply may legally be an error response instead of data.
 pub fn transact_data_in(code: u16, tx: u32, params: [u32]) -> Vec<u8> needs { warpwire.usb.Link } fails { Error } {
     let command = encode_command(code, tx, params)
-    try {
-        warpwire.usb.Link.write(command.view_of())?
-    } catch {
-        _ => fail Error.Transport,
-    }
+    write_link(command.view_of())?
 
-    let data_raw = read_link()?
+    let data_raw = read_container()?
     let data_head = decode_head(data_raw.view_of())?
     if data_head.tx != tx { fail Error.BadType }
     if data_head.kind == container_response {
@@ -129,9 +167,106 @@ pub fn transact_data_in(code: u16, tx: u32, params: [u32]) -> Vec<u8> needs { wa
     if data_head.kind != container_data || data_head.code != code { fail Error.BadType }
 
     let payload = data_raw.slice(12u64, data_head.len.to_u64())
-    let response_raw = read_link()?
+    let response_raw = read_container()?
     validate_response(response_raw.view_of(), tx)?
     payload
+}
+
+
+pub fn encode_data(code: u16, tx: u32, payload: [u8]) -> Vec<u8> {
+    let len = 12u32 + payload.len().to_u32()
+    let out = std.bytes.Bytes.with_capacity(len.to_u64())
+    out.push_u32_le(len)
+    out.push_u16_le(container_data)
+    out.push_u16_le(code)
+    out.push_u32_le(tx)
+    out.push_bytes(payload)
+    out.into_vec()
+}
+
+/// Runs one data-out operation: command container, data container, then one
+/// validated response. Large-file streaming is layered on this transaction shape.
+pub fn transact_data_out(code: u16, tx: u32, params: [u32], payload: [u8]) -> Response needs { warpwire.usb.Link } fails { Error } {
+    let command = encode_command(code, tx, params)
+    write_link(command.view_of())?
+    let data = encode_data(code, tx, payload)
+    write_link(data.view_of())?
+    let response_raw = read_container()?
+    validate_response(response_raw.view_of(), tx)?
+}
+
+/// Streaming variant of a data-in operation. Payload bytes are handed to
+/// `on_chunk` in at most 256 KiB pieces instead of being accumulated in memory.
+pub fn transact_data_in_stream(
+    code: u16,
+    tx: u32,
+    params: [u32],
+    on_chunk: |[u8]| -> () from { on_chunk } fails E,
+) -> u64 needs { warpwire.usb.Link } fails { Error, E } {
+    let command = encode_command(code, tx, params)
+    write_link(command.view_of())?
+
+    let head_bytes = read_exact_amount(12u64)?
+    let head = container_head_exact(head_bytes.view_of())?
+    if head.tx != tx { fail Error.BadType }
+    if head.kind == container_response {
+        let rest = read_exact_amount(head.len.to_u64() - 12u64)?
+        let raw = std.bytes.Bytes.with_capacity(head.len.to_u64())
+        raw.push_bytes(head_bytes.view_of())
+        raw.push_bytes(rest.view_of())
+        validate_response(raw.view_of(), tx)?
+        fail Error.BadType
+    }
+    if head.kind != container_data || head.code != code { fail Error.BadType }
+
+    let remaining = head.len.to_u64() - 12u64
+    while remaining > 0u64 {
+        let want = std.num.min(remaining, 256u64 * 1024u64)
+        let chunk = read_exact_amount(want)?
+        on_chunk(chunk.view_of())?
+        remaining -= chunk.len()
+    }
+
+    let response_raw = read_container()?
+    validate_response(response_raw.view_of(), tx)?
+    head.len.to_u64() - 12u64
+}
+
+/// Streaming variant of a data-out operation. `next_chunk` is repeatedly given a
+/// cleared reusable buffer and must return true while it produced another chunk.
+/// The stream must produce exactly `payload_len` bytes.
+pub fn transact_data_out_stream(
+    code: u16,
+    tx: u32,
+    params: [u32],
+    payload_len: u64,
+    next_chunk: |mut std.bytes.Bytes| -> bool from { next_chunk } fails E,
+) -> Response needs { warpwire.usb.Link } fails { Error, E } {
+    if payload_len > (std.u32.MAX.to_u64() - 12u64) { fail Error.BadLength }
+    let command = encode_command(code, tx, params)
+    write_link(command.view_of())?
+
+    let len = 12u32 + payload_len.to_u32()
+    let head = std.bytes.Bytes.with_capacity(12u64)
+    head.push_u32_le(len)
+    head.push_u16_le(container_data)
+    head.push_u16_le(code)
+    head.push_u32_le(tx)
+    write_link(head.view_of())?
+
+    let sent: u64 = 0u64
+    let buf = std.bytes.Bytes.with_capacity(256u64 * 1024u64)
+    while sent < payload_len {
+        buf.clear()
+        let more = next_chunk(mut buf)?
+        if !more || buf.is_empty() { fail Error.Transport }
+        if buf.len() > payload_len - sent { fail Error.BadLength }
+        write_link(buf.view_of())?
+        sent += buf.len()
+    }
+
+    let response_raw = read_container()?
+    validate_response(response_raw.view_of(), tx)?
 }
 
 /// Decodes MTP's standard `uint32 count followed by count uint32 values` array.
@@ -160,7 +295,6 @@ pub fn get_object_handles(tx: u32, storage: u32, format: u16, parent: u32) -> Ve
     decode_u32_list(payload.view_of())?
 }
 
-pub const op_get_object_info: u16 = 0x1008u16
 pub const object_format_undefined: u16 = 0x3000u16
 pub const object_format_association: u16 = 0x3001u16
 
@@ -226,4 +360,84 @@ pub fn decode_object_info(payload: [u8]) -> ObjectInfo fails { Error } {
 pub fn get_object_info(tx: u32, handle: u32) -> ObjectInfo needs { warpwire.usb.Link } fails { Error } {
     let payload = transact_data_in(op_get_object_info, tx, [handle])?
     decode_object_info(payload.view_of())?
+}
+
+fn push_mtp_string(mut out: std.bytes.Bytes, text: str) {
+    if text.is_empty() {
+        out.push_byte(0u8)
+        return
+    }
+    let units = std.utf16.utf8_to_utf16(text)
+    out.push_byte((units.len() + 1u64).to_u8())
+    for unit in units { out.push_u16_le(unit) }
+    out.push_u16_le(0u16)
+}
+
+/// Encodes the ObjectInfo dataset accepted by SendObjectInfo. Thumbnail fields are
+/// zero because Warpwire transfers file bytes first and generates previews locally.
+pub fn encode_object_info(info: ObjectInfo) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_u32_le(info.storage)
+    out.push_u16_le(info.format)
+    out.push_u16_le(0u16)
+    out.push_u32_le(info.compressed_size)
+    out.push_u16_le(0u16)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(info.parent)
+    out.push_u16_le(info.association_type)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    push_mtp_string(mut out, info.filename)
+    push_mtp_string(mut out, info.capture_date)
+    push_mtp_string(mut out, info.modified_date)
+    push_mtp_string(mut out, "")
+    out.into_vec()
+}
+
+/// Reads one object payload. This first implementation keeps the object in memory;
+/// it is the correctness baseline for the chunked/file-backed fast path.
+pub fn get_object(tx: u32, handle: u32) -> Vec<u8> needs { warpwire.usb.Link } fails { Error } {
+    transact_data_in(op_get_object, tx, [handle])?
+}
+
+/// Streams one object payload without materializing it in the protocol layer.
+pub fn get_object_stream(
+    tx: u32,
+    handle: u32,
+    on_chunk: |[u8]| -> () from { on_chunk } fails E,
+) -> u64 needs { warpwire.usb.Link } fails { Error, E } {
+    transact_data_in_stream(op_get_object, tx, [handle], on_chunk)?
+}
+
+@derive(Copy)
+pub struct SendObjectInfoResult {
+    pub storage: u32
+    pub parent: u32
+    pub handle: u32
+}
+
+pub fn send_object_info(tx: u32, storage: u32, parent: u32, info: ObjectInfo) -> SendObjectInfoResult needs { warpwire.usb.Link } fails { Error } {
+    let payload = encode_object_info(info)
+    let r = transact_data_out(op_send_object_info, tx, [storage, parent], payload.view_of())?
+    if r.params.len() < 3u64 { fail Error.BadLength }
+    SendObjectInfoResult { storage: r.params[0], parent: r.params[1], handle: r.params[2] }
+}
+
+/// Sends one object payload after SendObjectInfo has allocated its handle.
+pub fn send_object(tx: u32, payload: [u8]) needs { warpwire.usb.Link } fails { Error } {
+    let _ = transact_data_out(op_send_object, tx, [], payload)?
+}
+
+/// Streams one object payload after SendObjectInfo has allocated its handle.
+pub fn send_object_stream(
+    tx: u32,
+    payload_len: u64,
+    next_chunk: |mut std.bytes.Bytes| -> bool from { next_chunk } fails E,
+) needs { warpwire.usb.Link } fails { Error, E } {
+    let _ = transact_data_out_stream(op_send_object, tx, [], payload_len, next_chunk)?
 }

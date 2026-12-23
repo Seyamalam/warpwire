@@ -14,16 +14,14 @@ Warpwire is an experimental native Mac app for browsing, pulling, pushing, and o
 
 ## Status
 
-Early construction. The native shell now opens, scans for an MTP-class USB interface, opens a session, reads storage IDs, and displays the first objects at the storage root. The MTP codec, object metadata parser, transfer-state model, fake-link protocol tests, and direct IOKit USB shim are implemented in this repository.
+Early construction. The native shell opens, scans for an MTP-class USB interface, opens a session, reads storage IDs, browses folders, downloads files into `~/Downloads/Warpwire`, and accepts a local path for upload. MTP payloads stream in chunks instead of being buffered whole, while USB scanning and transfers run on a worker task so the UI thread stays responsive. The MTP codec, object metadata parser, transfer-state model, fake-link protocol tests, and direct IOKit USB shim are implemented in this repository.
 
 The current thin-vertical-slice remainder is:
 
 1. validate detection/session/listing against a physical Android phone;
 2. decode device and storage descriptions;
-3. stream one download;
-4. stream one upload;
-5. move USB work behind a worker completion model so the UI thread never waits;
-6. verify clean disconnect and reconnect.
+3. validate real download/upload throughput and device quirks;
+4. verify clean disconnect, cancellation, and reconnect.
 
 No Android device is currently connected to this development machine, so hardware validation is pending.
 

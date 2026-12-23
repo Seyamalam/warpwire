@@ -44,3 +44,78 @@ pub fn percent(p: TransferProgress) -> u64 {
     if p.bytes_total == 0u64 { return 0u64 }
     std.num.min(100u64, (p.bytes_done * 100u64) / p.bytes_total)
 }
+
+
+pub fn safe_filename(name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(name.len())
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == '/' || b == '\\' || b == 0u8 { out.push_byte('_') } else { out.push_byte(b) }
+    }
+    if out.len() == 0u64 { return "object" }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Downloads one MTP object directly into a local file. Payload bytes stream through
+/// 256 KiB protocol chunks and are written as they arrive rather than buffered whole.
+pub fn pull_object_progress(
+    tx: u32,
+    handle: u32,
+    path: str,
+    on_progress: |u64| -> () from { on_progress },
+) -> u64 needs { warpwire.usb.Link, std.sys.Fs } fails { warpwire.mtp.Error, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let done: u64 = 0u64
+    warpwire.mtp.get_object_stream(tx, handle, |chunk: [u8]| -> () {
+        std.sys.Fs.write_all(fd, chunk)?
+        done += chunk.len()
+        on_progress(done)
+    })?
+}
+
+pub fn pull_object(tx: u32, handle: u32, path: str) -> u64 needs { warpwire.usb.Link, std.sys.Fs } fails { warpwire.mtp.Error, std.sys.IoError } {
+    pull_object_progress(tx, handle, path, |_done: u64| -> () {})?
+}
+
+/// Uploads one local file as a child object. `tx` is used for SendObjectInfo and
+/// `tx + 1` for SendObject; the allocated MTP object handle is returned.
+pub fn push_object_progress(
+    tx: u32,
+    storage: u32,
+    parent: u32,
+    path: str,
+    move filename: str,
+    on_progress: |u64| -> () from { on_progress },
+) -> u32 needs { warpwire.usb.Link, std.sys.Fs } fails { warpwire.mtp.Error, std.sys.IoError } {
+    let stat = std.sys.Fs.stat(path)?
+    if stat.len > std.u32.MAX.to_u64() - 12u64 { fail warpwire.mtp.Error.BadLength }
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let info = warpwire.mtp.ObjectInfo {
+        storage,
+        format: warpwire.mtp.object_format_undefined,
+        compressed_size: stat.len.to_u32(),
+        parent,
+        association_type: 0u16,
+        filename: move filename,
+        capture_date: "",
+        modified_date: "",
+    }
+    let allocated = warpwire.mtp.send_object_info(tx, storage, parent, info)?
+    let done: u64 = 0u64
+    warpwire.mtp.send_object_stream(tx + 1u32, stat.len, |mut buf: std.bytes.Bytes| -> bool {
+        let n = std.sys.Fs.read_some(fd, mut buf)?
+        if n > 0u64 {
+            done += n
+            on_progress(done)
+        }
+        n > 0u64
+    })?
+    allocated.handle
+}
+
+pub fn push_object(tx: u32, storage: u32, parent: u32, path: str, move filename: str) -> u32 needs { warpwire.usb.Link, std.sys.Fs } fails { warpwire.mtp.Error, std.sys.IoError } {
+    push_object_progress(tx, storage, parent, path, move filename, |_done: u64| -> () {})?
+}

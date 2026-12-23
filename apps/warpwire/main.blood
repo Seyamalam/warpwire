@@ -1,12 +1,31 @@
 namespace warpwire
 
-@derive(Copy, Eq)
 enum Msg {
     Scan
+    Back
+    Poll
+    Pull { index: u64 }
+    Open { index: u64 }
+    Push
+    SetUploadPath { value: str }
+}
+
+enum WorkerJob {
+    Scan { parent: u32 }
+    Pull { handle: u32, name: str, size: u64, dir: str }
+    Push { path: str, parent: u32, storage: u32 }
+}
+
+enum WorkerEvent {
+    ScanDone { report: ScanReport }
+    TransferProgress { done: u64, total: u64 }
+    TransferDone { ok: bool, path: str, bytes: u64, message: str }
 }
 
 struct ScanReport {
     connected: bool
+    parent: u32
+    storage: u32
     storages: u64
     status: str
     detail: str
@@ -15,16 +34,25 @@ struct ScanReport {
 
 struct ShellState {
     connected: bool = false
+    scanning: bool = false
+    current_parent: u32 = 0xffffffffu32
+    storage: u32 = 0u32
+    back_stack: Vec<u32> = []
     storages: u64 = 0
     status: str = "Waiting for a wired Android device"
     detail: str = "Connect the phone by USB, unlock it, then scan."
     entries: Vec<warpwire.core.FileEntry> = []
     progress: warpwire.core.TransferProgress = warpwire.core.TransferProgress {}
+    download_dir: str = "Downloads/Warpwire"
+    upload_path: str = ""
+    transfer_status: str = "Choose a file in the device root to pull it into Downloads/Warpwire."
 }
 
-fn report(move status: str, move detail: str) -> ScanReport {
+fn report(move status: str, move detail: str, parent: u32) -> ScanReport {
     ScanReport {
         connected: false
+        parent,
+        storage: 0u32
         storages: 0
         status,
         detail,
@@ -32,9 +60,9 @@ fn report(move status: str, move detail: str) -> ScanReport {
     }
 }
 
-fn scan_device() -> ScanReport needs { warpwire.usb.macos.Shim } {
+fn scan_device(parent: u32) -> ScanReport needs { warpwire.usb.macos.Shim } {
     if !warpwire.usb.macos.probe_any() {
-        return report("No wired MTP device detected", "Warpwire did not find a USB interface using the MTP/PTP class.")
+        return report("No wired MTP device detected", "Warpwire did not find a USB interface using the MTP/PTP class.", parent)
     }
 
     let opened: Result<warpwire.usb.macos.Device, warpwire.usb.Error> = try {
@@ -44,7 +72,7 @@ fn scan_device() -> ScanReport needs { warpwire.usb.macos.Shim } {
     }
     let device = match move opened {
         .Ok(d) => d,
-        .Err(_) => return report("USB claim failed", "An MTP-like interface is present, but macOS would not hand it to Warpwire."),
+        .Err(_) => return report("USB claim failed", "An MTP-like interface is present, but macOS would not hand it to Warpwire.", parent),
     }
 
     provide { warpwire.usb.macos.DeviceLink(move device) } {
@@ -55,7 +83,7 @@ fn scan_device() -> ScanReport needs { warpwire.usb.macos.Shim } {
             e => .Err(e)
         }
         if session_result is .Err(_) {
-            return report("MTP session refused", "The device answered USB traffic but rejected OpenSession.")
+            return report("MTP session refused", "The device answered USB traffic but rejected OpenSession.", parent)
         }
 
         tx += 1u32
@@ -65,22 +93,22 @@ fn scan_device() -> ScanReport needs { warpwire.usb.macos.Shim } {
             e => .Err(e)
         }
         let storages = match move storage_result {
-            .Err(_) => return report("Storage discovery failed", "The MTP session opened, but GetStorageIDs did not complete."),
+            .Err(_) => return report("Storage discovery failed", "The MTP session opened, but GetStorageIDs did not complete.", parent),
             .Ok(s) => s,
         }
         if storages.len() == 0u64 {
-            return report("No MTP storage exposed", "The phone opened a session but reported zero storage targets.")
+            return report("No MTP storage exposed", "The phone opened a session but reported zero storage targets.", parent)
         }
 
         tx += 1u32
         let storage = storages[0]
         let handles_result: Result<Vec<u32>, warpwire.mtp.Error> = try {
-            .Ok(warpwire.mtp.get_object_handles(tx, storage, 0u16, 0xffffffffu32)?)
+            .Ok(warpwire.mtp.get_object_handles(tx, storage, 0u16, parent)?)
         } catch {
             e => .Err(e)
         }
         let handles = match move handles_result {
-            .Err(_) => return report("Root folder could not be read", "GetObjectHandles failed for the first storage target."),
+            .Err(_) => return report("Folder could not be read", "GetObjectHandles failed for this storage folder.", parent),
             .Ok(h) => h,
         }
 
@@ -107,12 +135,185 @@ fn scan_device() -> ScanReport needs { warpwire.usb.macos.Shim } {
         let _ = warpwire.mtp.transact(warpwire.mtp.op_close_session, tx, []) ?? warpwire.mtp.Response { code: 0u16, tx: 0u32, params: [] }
         ScanReport {
             connected: true
+            parent,
+            storage,
             storages: storages.len()
             status: "Connected"
             detail: "${handles.len()} object(s) at the first storage root; showing ${entries.len()}."
             entries: move entries,
         }
     }
+}
+
+fn send_pull_done(
+    reports: std.sync.Sink<WorkerEvent>,
+    ok: bool,
+    move path: str,
+    bytes: u64,
+    move message: str,
+) {
+    let _ = reports.send(WorkerEvent.TransferDone { ok, path: move path, bytes, message: move message })
+}
+
+fn pull_destination(move filename: str, dir: str) -> Result<str, u8> needs { std.sys.Fs } {
+    let made: Result<(), u8> = try {
+        std.sys.Fs.make_dir_all(dir)?
+        .Ok(())
+    } catch {
+        _ => .Err(1u8),
+    }
+    if made is .Err(_) { return .Err(1u8) }
+    .Ok(std.path.join(dir, filename))
+}
+
+fn perform_pull(
+    handle: u32,
+    size: u64,
+    move name: str,
+    move dir: str,
+    reports: std.sync.Sink<WorkerEvent>,
+) needs { warpwire.usb.macos.Shim, std.sys.Fs } {
+    let safe_name = warpwire.core.safe_filename(name)
+    let destination_result = pull_destination(safe_name, dir)
+    let path = match move destination_result {
+        .Err(_) => {
+            send_pull_done(reports, false, "", 0u64, "Could not create the Downloads/Warpwire folder.")
+            return
+        }
+        .Ok(p) => p,
+    }
+
+    let opened: Result<warpwire.usb.macos.Device, warpwire.usb.Error> = try {
+        .Ok(warpwire.usb.macos.open_first()?)
+    } catch {
+        e => .Err(e)
+    }
+    let device = match move opened {
+        .Err(_) => {
+            send_pull_done(reports, false, move path, 0u64, "USB device could not be claimed for the transfer.")
+            return
+        }
+        .Ok(d) => d,
+    }
+
+    provide { warpwire.usb.macos.DeviceLink(move device) } {
+        let session_result: Result<warpwire.mtp.Response, warpwire.mtp.Error> = try {
+            .Ok(warpwire.mtp.transact(warpwire.mtp.op_open_session, 1u32, [1u32])?)
+        } catch {
+            e => .Err(e)
+        }
+        if session_result is .Err(_) {
+            send_pull_done(reports, false, move path, 0u64, "MTP OpenSession failed before the transfer.")
+            return
+        }
+
+        let bytes_result: Result<u64, u8> = try {
+            .Ok(warpwire.core.pull_object_progress(2u32, handle, path, |done: u64| -> () {
+                let _ = reports.try_send(WorkerEvent.TransferProgress { done, total: size })
+            })?)
+        } catch {
+            _ => .Err(1u8),
+        }
+        let _ = warpwire.mtp.transact(warpwire.mtp.op_close_session, 3u32, []) ?? warpwire.mtp.Response { code: 0u16, tx: 0u32, params: [] }
+        match move bytes_result {
+            .Ok(bytes) => send_pull_done(reports, true, move path, bytes, "Download complete."),
+            .Err(_) => send_pull_done(reports, false, move path, 0u64, "The download failed or was interrupted."),
+        }
+    }
+}
+
+fn perform_push(
+    move path: str,
+    parent: u32,
+    storage: u32,
+    reports: std.sync.Sink<WorkerEvent>,
+) needs { warpwire.usb.macos.Shim, std.sys.Fs } {
+    let filename_result: Result<str, u8> = try {
+        .Ok(std.path.file_name(path)?)
+    } catch {
+        _ => .Err(1u8),
+    }
+    let size_result: Result<u64, u8> = try {
+        .Ok(std.sys.Fs.stat(path)?.len)
+    } catch {
+        _ => .Err(1u8),
+    }
+    if filename_result is .Err(_) || size_result is .Err(_) {
+        send_pull_done(reports, false, move path, 0u64, "The local file could not be read.")
+        return
+    }
+    let filename = move filename_result
+    let total = move size_result
+    let name = match move filename {
+        .Ok(f) => f,
+        .Err(_) => return,
+    }
+    let size = match move total {
+        .Ok(n) => n,
+        .Err(_) => return,
+    }
+
+    let opened: Result<warpwire.usb.macos.Device, warpwire.usb.Error> = try {
+        .Ok(warpwire.usb.macos.open_first()?)
+    } catch {
+        e => .Err(e)
+    }
+    let device = match move opened {
+        .Err(_) => {
+            send_pull_done(reports, false, move path, 0u64, "USB device could not be claimed for the upload.")
+            return
+        }
+        .Ok(d) => d,
+    }
+
+    provide { warpwire.usb.macos.DeviceLink(move device) } {
+        let session_result: Result<warpwire.mtp.Response, warpwire.mtp.Error> = try {
+            .Ok(warpwire.mtp.transact(warpwire.mtp.op_open_session, 1u32, [1u32])?)
+        } catch {
+            e => .Err(e)
+        }
+        if session_result is .Err(_) {
+            send_pull_done(reports, false, move path, 0u64, "MTP OpenSession failed before the upload.")
+            return
+        }
+
+        let handle_result: Result<u32, u8> = try {
+            .Ok(warpwire.core.push_object_progress(2u32, storage, parent, path, move name, |done: u64| -> () {
+                let _ = reports.try_send(WorkerEvent.TransferProgress { done, total: size })
+            })?)
+        } catch {
+            _ => .Err(1u8),
+        }
+        let _ = warpwire.mtp.transact(warpwire.mtp.op_close_session, 4u32, []) ?? warpwire.mtp.Response { code: 0u16, tx: 0u32, params: [] }
+        match move handle_result {
+            .Ok(_) => send_pull_done(reports, true, move path, size, "Upload complete."),
+            .Err(_) => send_pull_done(reports, false, move path, 0u64, "The upload failed or was interrupted."),
+        }
+    }
+}
+
+fn scan_worker(move jobs: std.sync.Receiver<WorkerJob>, move reports: std.sync.Sink<WorkerEvent>) needs { warpwire.usb.macos.Shim, std.sys.Fs } {
+    let open = true
+    while open {
+        let job: Result<WorkerJob, std.sync.ChannelClosed> = try {
+            .Ok(jobs.recv()?)
+        } catch {
+            e => .Err(e)
+        }
+        match move job {
+            .Err(_) => open = false,
+            .Ok(j) => match move j {
+                WorkerJob.Scan { parent } => {
+                    let report = scan_device(parent)
+                    let _ = reports.send(WorkerEvent.ScanDone { report: move report })
+                }
+                WorkerJob.Pull { handle, name, size, dir } => perform_pull(handle, size, move name, move dir, reports),
+                WorkerJob.Push { path, parent, storage } => perform_push(move path, parent, storage, reports),
+            },
+        }
+    }
+    std.sync.Receiver.release(move jobs)
+    std.sync.Sink.release(move reports)
 }
 
 fn draw(s: ShellState, mut v: ui.View<Msg>) {
@@ -130,7 +331,7 @@ fn draw(s: ShellState, mut v: ui.View<Msg>) {
         clip_children: true
     })
     let scan_button = ui.kit.ButtonStyle { kind: .Primary, size: .Md, radius: 8.0, fill: true }
-    let conn_label = if s.connected { "USB MTP online" } else { "Offline" }
+    let conn_label = if s.scanning { "Scanning USB" } else if s.connected { "USB MTP online" } else { "Offline" }
 
     v.col("root", ui.Box { h: .Fill, gap: 16.0, style: root }) { mut v =>
         v.row("header", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
@@ -140,6 +341,7 @@ fn draw(s: ShellState, mut v: ui.View<Msg>) {
             }
             v.space()
             v.text("connection", conn_label, muted)
+            ui.kit.button(mut v, "back", "Back", ui.kit.ButtonStyle { kind: .Secondary, size: .Md, radius: 8.0 }, .Dark, Msg.Back)
             ui.kit.button(mut v, "scan", "Scan USB", scan_button, .Dark, Msg.Scan)
         }
 
@@ -151,11 +353,16 @@ fn draw(s: ShellState, mut v: ui.View<Msg>) {
 
         v.col("transfer-card", ui.Box { gap: 6.0, style: card }) { mut v =>
             v.text("transfer-title", "Transfer engine", ui.StyleId.none())
-            if s.progress.bytes_total == 0u64 {
+            if s.progress.bytes_total == 0u64 && s.progress.state == warpwire.core.TransferState.Queued {
                 v.text("transfer-state", "Idle — queueing and progress accounting are ready.", muted)
             } else {
                 let pct = warpwire.core.percent(s.progress)
                 v.text("transfer-state", "${pct}% of ${warpwire.core.format_size(s.progress.bytes_total)}", muted)
+            }
+            v.text("transfer-detail", s.transfer_status, muted)
+            v.row("upload-row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                v.field("upload-path", "Local file path to push…", s.upload_path, ui.FieldSpec { w: .Fill, h: .Fixed(30.0) }, |move text| Msg.SetUploadPath { value: move text })
+                ui.kit.button(mut v, "push", "Push", ui.kit.ButtonStyle { kind: .Secondary, size: .Md, radius: 8.0 }, .Dark, Msg.Push)
             }
         }
 
@@ -177,6 +384,7 @@ fn draw(s: ShellState, mut v: ui.View<Msg>) {
                             v.space()
                             v.text("size", if e.is_dir { "—" } else { warpwire.core.format_size(e.size) }, muted)
                         }
+                        v.on_click(if e.is_dir { Msg.Open { index: i } } else { Msg.Pull { index: i } })
                     }
                 }
             }
@@ -184,24 +392,155 @@ fn draw(s: ShellState, mut v: ui.View<Msg>) {
     }
 }
 
-fn apply_scan(mut s: ShellState) needs { warpwire.usb.macos.Shim } {
-    let ScanReport { connected, storages, status, detail, entries } = scan_device()
+fn apply_report(mut s: ShellState, move report: ScanReport) {
+    let ScanReport { connected, parent, storage, storages, status, detail, entries } = move report
     s.connected = connected
+    s.scanning = false
+    s.current_parent = parent
+    s.storage = storage
     s.storages = storages
     s.status = move status
     s.detail = move detail
     s.entries = move entries
 }
 
-pub fn main() -> u8 {
+fn downloads_dir() -> str needs { std.sys.Env } {
+    let home = if std.sys.home_dir() is .Some(h) { h } else { "." }
+    std.path.join(home, "Downloads/Warpwire")
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs } {
     provide { ui.WindowHost } {
         provide { warpwire.usb.macos.Shim } {
-            ui.app.run("Warpwire", 760.0, 560.0, ShellState {}, draw,
-                { mut s, move msg, mut _cmds =>
-                    match move msg {
-                        Msg.Scan => apply_scan(mut s),
+            provide { std.tasks.PoolTasks } {
+                let jobs = std.sync.Channel.new<WorkerJob>(4u64)
+                defer std.sync.Channel.release(move jobs)
+                let job_sink = jobs.sink()
+                defer std.sync.Sink.release(move job_sink)
+                let reports = std.sync.Channel.new<WorkerEvent>(256u64)
+                defer std.sync.Channel.release(move reports)
+                let report_sink = reports.sink()
+                defer std.sync.Sink.release(move report_sink)
+                let job_receiver = jobs.with_receiver(|r: std.sync.Receiver<WorkerJob>| -> std.sync.Receiver<WorkerJob> { r.share() })
+                defer std.sync.Receiver.release(move job_receiver)
+
+                let initial_state = ShellState { download_dir: downloads_dir() }
+                scope {
+                    let worker = fork {
+                        let worker_jobs = job_receiver.share()
+                        let worker_reports = report_sink.share()
+                        scan_worker(move worker_jobs, move worker_reports)
                     }
-                })
+                    let code = ui.app.run("Warpwire", 760.0, 560.0, move initial_state, draw,
+                        { mut s, move msg, mut cmds =>
+                            match move msg {
+                                Msg.Scan => {
+                                    if !s.scanning {
+                                        s.scanning = true
+                                        s.status = "Scanning USB"
+                                        s.detail = "Opening the device and reading the storage root in the background."
+                                        let _ = job_sink.try_send(WorkerJob.Scan { parent: s.current_parent })
+                                        cmds.after(std.time.millis(50i64), Msg.Poll)
+                                    }
+                                }
+                                Msg.Poll => {
+                                    while true {
+                                        let incoming = reports.try_recv()
+                                        if move incoming is .Ok(event) {
+                                            match move event {
+                                                WorkerEvent.ScanDone { report } => apply_report(mut s, move report),
+                                                WorkerEvent.TransferProgress { done, total } => {
+                                                    s.progress.bytes_done = done
+                                                    s.progress.bytes_total = total
+                                                    s.progress.state = warpwire.core.TransferState.Running
+                                                }
+                                                WorkerEvent.TransferDone { ok, path, bytes, message } => {
+                                                    s.progress.bytes_done = bytes
+                                                    s.progress.state = if ok { warpwire.core.TransferState.Done } else { warpwire.core.TransferState.Failed }
+                                                    s.transfer_status = if ok { "${message} ${path}" } else { move message }
+                                                }
+                                            }
+                                        } else {
+                                            break
+                                        }
+                                    }
+                                    if s.scanning || s.progress.state == warpwire.core.TransferState.Running {
+                                        cmds.after(std.time.millis(50i64), Msg.Poll)
+                                    }
+                                }
+                                Msg.Back => {
+                                    if !s.scanning && !s.back_stack.is_empty() {
+                                        let parent = s.back_stack.pop() ?? 0xffffffffu32
+                                        s.scanning = true
+                                        s.status = "Scanning USB"
+                                        s.detail = "Opening the parent folder in the background."
+                                        let _ = job_sink.try_send(WorkerJob.Scan { parent })
+                                        cmds.after(std.time.millis(50i64), Msg.Poll)
+                                    }
+                                }
+                                Msg.Open { index } => {
+                                    if !s.scanning {
+                                        let selected: Option<(u32, bool)> = if s.entries.get_view(index) is .Some(e) {
+                                            .Some((e.handle, e.is_dir))
+                                        } else {
+                                            .None
+                                        }
+                                        if move selected is .Some(sel) {
+                                            let (handle, is_dir) = move sel
+                                            if is_dir {
+                                                s.back_stack.push(s.current_parent)
+                                                s.scanning = true
+                                                s.status = "Scanning USB"
+                                                s.detail = "Opening the folder in the background."
+                                                let _ = job_sink.try_send(WorkerJob.Scan { parent: handle })
+                                                cmds.after(std.time.millis(50i64), Msg.Poll)
+                                            }
+                                        }
+                                    }
+                                }
+                                Msg.Pull { index } => {
+                                    if s.progress.state != warpwire.core.TransferState.Running {
+                                        let selected: Option<(u32, str, u64, bool)> = if s.entries.get_view(index) is .Some(e) {
+                                            .Some((e.handle, e.name.clone(), e.size, e.is_dir))
+                                        } else {
+                                            .None
+                                        }
+                                        if move selected is .Some(sel) {
+                                            let (handle, name, size, is_dir) = move sel
+                                            if is_dir {
+                                                s.transfer_status = "Folder navigation is not implemented yet."
+                                            } else {
+                                                s.progress = warpwire.core.TransferProgress { bytes_done: 0u64, bytes_total: size, state: warpwire.core.TransferState.Running }
+                                                s.transfer_status = "Downloading $name"
+                                                let _ = job_sink.try_send(WorkerJob.Pull { handle, name: move name, size, dir: s.download_dir.clone() })
+                                                cmds.after(std.time.millis(50i64), Msg.Poll)
+                                            }
+                                        }
+                                    }
+                                }
+                                Msg.Push => {
+                                    if s.progress.state != warpwire.core.TransferState.Running {
+                                        if s.storage == 0u32 {
+                                            s.transfer_status = "Scan a device before pushing files."
+                                        } else if s.upload_path.is_empty() {
+                                            s.transfer_status = "Enter a local file path first."
+                                        } else {
+                                            let path = s.upload_path.clone()
+                                            s.progress = warpwire.core.TransferProgress { bytes_done: 0u64, bytes_total: 0u64, state: warpwire.core.TransferState.Running }
+                                            s.transfer_status = "Uploading $path"
+                                            let _ = job_sink.try_send(WorkerJob.Push { path: move path, parent: s.current_parent, storage: s.storage })
+                                            cmds.after(std.time.millis(50i64), Msg.Poll)
+                                        }
+                                    }
+                                }
+                                Msg.SetUploadPath { value } => s.upload_path = move value,
+                            }
+                        })
+                    job_sink.close()
+                    worker.join_ok()
+                    code
+                }
+            }
         }
     }
 }
