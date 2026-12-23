@@ -1,18 +1,42 @@
 namespace warpwire
 
-@derive(Copy)
-enum ConnectOutcome {
-    ClaimFailed
-    SessionFailed
-    StorageFailed
-    Ready { storages: u64 }
+@derive(Copy, Eq)
+enum Msg {
+    Scan
 }
 
-fn say(line: str) needs { std.sys.Stdio } {
-    std.sys.Stdio.write_out(line) ?? ()
+struct ScanReport {
+    connected: bool
+    storages: u64
+    status: str
+    detail: str
+    entries: Vec<warpwire.core.FileEntry>
 }
 
-fn connect_and_probe() -> ConnectOutcome needs { warpwire.usb.macos.Shim, std.sys.Stdio } {
+struct ShellState {
+    connected: bool = false
+    storages: u64 = 0
+    status: str = "Waiting for a wired Android device"
+    detail: str = "Connect the phone by USB, unlock it, then scan."
+    entries: Vec<warpwire.core.FileEntry> = []
+    progress: warpwire.core.TransferProgress = warpwire.core.TransferProgress {}
+}
+
+fn report(move status: str, move detail: str) -> ScanReport {
+    ScanReport {
+        connected: false
+        storages: 0
+        status,
+        detail,
+        entries: [],
+    }
+}
+
+fn scan_device() -> ScanReport needs { warpwire.usb.macos.Shim } {
+    if !warpwire.usb.macos.probe_any() {
+        return report("No wired MTP device detected", "Warpwire did not find a USB interface using the MTP/PTP class.")
+    }
+
     let opened: Result<warpwire.usb.macos.Device, warpwire.usb.Error> = try {
         .Ok(warpwire.usb.macos.open_first()?)
     } catch {
@@ -20,55 +44,164 @@ fn connect_and_probe() -> ConnectOutcome needs { warpwire.usb.macos.Shim, std.sy
     }
     let device = match move opened {
         .Ok(d) => d,
-        .Err(_) => return ConnectOutcome.ClaimFailed,
-    }
-
-    let info_result: Result<warpwire.usb.macos.DeviceInfo, warpwire.usb.Error> = try {
-        .Ok(warpwire.usb.macos.device_info(device)?)
-    } catch {
-        e => .Err(e)
-    }
-    if info_result is .Ok(info) {
-        say("warpwire: claimed USB device ${info.vendor_id}:${info.product_id} on interface ${info.interface_number}\n")
-    } else {
-        say("warpwire: USB device metadata could not be read\n")
+        .Err(_) => return report("USB claim failed", "An MTP-like interface is present, but macOS would not hand it to Warpwire."),
     }
 
     provide { warpwire.usb.macos.DeviceLink(move device) } {
+        let tx: u32 = 1u32
         let session_result: Result<warpwire.mtp.Response, warpwire.mtp.Error> = try {
-            .Ok(warpwire.mtp.transact(warpwire.mtp.op_open_session, 1, [1u32])?)
+            .Ok(warpwire.mtp.transact(warpwire.mtp.op_open_session, tx, [1u32])?)
         } catch {
             e => .Err(e)
         }
-        if session_result is .Err(_) { return ConnectOutcome.SessionFailed }
+        if session_result is .Err(_) {
+            return report("MTP session refused", "The device answered USB traffic but rejected OpenSession.")
+        }
 
+        tx += 1u32
         let storage_result: Result<Vec<u32>, warpwire.mtp.Error> = try {
-            .Ok(warpwire.mtp.get_storage_ids(2)?)
+            .Ok(warpwire.mtp.get_storage_ids(tx)?)
         } catch {
             e => .Err(e)
         }
-        match move storage_result {
-            .Err(_) => ConnectOutcome.StorageFailed,
-            .Ok(storages) => {
-                let count = storages.len()
-                let _ = warpwire.mtp.transact(warpwire.mtp.op_close_session, 3, []) ?? warpwire.mtp.Response { code: 0u16, tx: 0u32, params: [] }
-                ConnectOutcome.Ready { storages: count }
-            },
+        let storages = match move storage_result {
+            .Err(_) => return report("Storage discovery failed", "The MTP session opened, but GetStorageIDs did not complete."),
+            .Ok(s) => s,
+        }
+        if storages.len() == 0u64 {
+            return report("No MTP storage exposed", "The phone opened a session but reported zero storage targets.")
+        }
+
+        tx += 1u32
+        let storage = storages[0]
+        let handles_result: Result<Vec<u32>, warpwire.mtp.Error> = try {
+            .Ok(warpwire.mtp.get_object_handles(tx, storage, 0u16, 0xffffffffu32)?)
+        } catch {
+            e => .Err(e)
+        }
+        let handles = match move handles_result {
+            .Err(_) => return report("Root folder could not be read", "GetObjectHandles failed for the first storage target."),
+            .Ok(h) => h,
+        }
+
+        let entries: Vec<warpwire.core.FileEntry> = []
+        let shown: u64 = 0u64
+        while shown < handles.len() && shown < 32u64 {
+            tx += 1u32
+            let handle = handles[shown]
+            let info_result: Result<warpwire.mtp.ObjectInfo, warpwire.mtp.Error> = try {
+                .Ok(warpwire.mtp.get_object_info(tx, handle)?)
+            } catch {
+                e => .Err(e)
+            }
+            if info_result is .Ok(info) {
+                let is_dir = info.is_dir()
+                let size = info.compressed_size.to_u64()
+                let name = move info.filename
+                entries.push(warpwire.core.FileEntry { handle, name: move name, size, is_dir })
+            }
+            shown += 1u64
+        }
+
+        tx += 1u32
+        let _ = warpwire.mtp.transact(warpwire.mtp.op_close_session, tx, []) ?? warpwire.mtp.Response { code: 0u16, tx: 0u32, params: [] }
+        ScanReport {
+            connected: true
+            storages: storages.len()
+            status: "Connected"
+            detail: "${handles.len()} object(s) at the first storage root; showing ${entries.len()}."
+            entries: move entries,
         }
     }
 }
 
-pub fn main() needs { std.sys.Stdio } {
-    provide { warpwire.usb.macos.Shim } {
-        if !warpwire.usb.macos.probe_any() {
-            say("warpwire: no wired MTP device detected\n")
-            return
+fn draw(s: ShellState, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(24.0) })
+    let title = v.style(ui.Style { font: ui.Font.sized(22.0, ui.FACE_SEMIBOLD) })
+    let muted = v.style(ui.Style { color: .Some(t.muted) })
+    let card = v.style(ui.Style {
+        bg: .Some(t.surface)
+        border: .Some(t.border)
+        border_w: 1.0
+        radius: 12.0
+        corners: .Squircle
+        pad: ui.Insets.all(14.0)
+        clip_children: true
+    })
+    let scan_button = ui.kit.ButtonStyle { kind: .Primary, size: .Md, radius: 8.0, fill: true }
+    let conn_label = if s.connected { "USB MTP online" } else { "Offline" }
+
+    v.col("root", ui.Box { h: .Fill, gap: 16.0, style: root }) { mut v =>
+        v.row("header", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+            v.col("title-block", ui.Box { gap: 4.0 }) { mut v =>
+                v.text("title", "Warpwire", title)
+                v.text("subtitle", "Wired Android files, without the wait", muted)
+            }
+            v.space()
+            v.text("connection", conn_label, muted)
+            ui.kit.button(mut v, "scan", "Scan USB", scan_button, .Dark, Msg.Scan)
         }
-        match connect_and_probe() {
-            ConnectOutcome.ClaimFailed => say("warpwire: an MTP interface was detected, but it could not be claimed\n"),
-            ConnectOutcome.SessionFailed => say("warpwire: MTP open-session failed\n"),
-            ConnectOutcome.StorageFailed => say("warpwire: MTP storage discovery failed\n"),
-            ConnectOutcome.Ready { storages } => say("warpwire: thin vertical slice completed; ${storages} storage target(s) visible\n"),
+
+        v.col("status-card", ui.Box { gap: 6.0, style: card }) { mut v =>
+            v.text("status", s.status, ui.StyleId.none())
+            v.text("detail", s.detail, muted)
+            v.text("storages", "${s.storages} storage target(s)", muted)
+        }
+
+        v.col("transfer-card", ui.Box { gap: 6.0, style: card }) { mut v =>
+            v.text("transfer-title", "Transfer engine", ui.StyleId.none())
+            if s.progress.bytes_total == 0u64 {
+                v.text("transfer-state", "Idle — queueing and progress accounting are ready.", muted)
+            } else {
+                let pct = warpwire.core.percent(s.progress)
+                v.text("transfer-state", "${pct}% of ${warpwire.core.format_size(s.progress.bytes_total)}", muted)
+            }
+        }
+
+        v.row("browser-head", ui.Box { align: .Center }) { mut v =>
+            v.text("browser-title", "Device root", ui.StyleId.none())
+            v.space()
+            v.text("entry-count", "${s.entries.len()} shown", muted)
+        }
+
+        v.scroll("entries", ui.Box { h: .Fill, style: card }) { mut v =>
+            if s.entries.len() == 0u64 {
+                v.text("empty", "No objects loaded yet. Scan after connecting and unlocking the phone.", muted)
+            } else {
+                for i in 0..s.entries.len() {
+                    if s.entries.get_view(i) is .Some(e) {
+                        v.row("entry-${i}", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                            v.text("kind", if e.is_dir { "DIR" } else { "FILE" }, muted)
+                            v.text("name", e.name, ui.StyleId.none())
+                            v.space()
+                            v.text("size", if e.is_dir { "—" } else { warpwire.core.format_size(e.size) }, muted)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn apply_scan(mut s: ShellState) needs { warpwire.usb.macos.Shim } {
+    let ScanReport { connected, storages, status, detail, entries } = scan_device()
+    s.connected = connected
+    s.storages = storages
+    s.status = move status
+    s.detail = move detail
+    s.entries = move entries
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost } {
+        provide { warpwire.usb.macos.Shim } {
+            ui.app.run("Warpwire", 760.0, 560.0, ShellState {}, draw,
+                { mut s, move msg, mut _cmds =>
+                    match move msg {
+                        Msg.Scan => apply_scan(mut s),
+                    }
+                })
         }
     }
 }

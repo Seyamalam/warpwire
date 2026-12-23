@@ -159,3 +159,71 @@ pub fn get_object_handles(tx: u32, storage: u32, format: u16, parent: u32) -> Ve
     let payload = transact_data_in(op_get_object_handles, tx, [storage, format.to_u32(), parent])?
     decode_u32_list(payload.view_of())?
 }
+
+pub const op_get_object_info: u16 = 0x1008u16
+pub const object_format_undefined: u16 = 0x3000u16
+pub const object_format_association: u16 = 0x3001u16
+
+/// The subset of MTP ObjectInfo needed for fast browsing. The parser still consumes
+/// and validates the full dataset layout, including the four trailing UTF-16 strings.
+pub struct ObjectInfo {
+    pub storage: u32
+    pub format: u16
+    pub compressed_size: u32
+    pub parent: u32
+    pub association_type: u16
+    pub filename: str
+    pub capture_date: str
+    pub modified_date: str
+}
+
+pub fn ObjectInfo.is_dir(info: ObjectInfo) -> bool {
+    info.format == object_format_association
+}
+
+fn read_mtp_string(payload: [u8], at: u64) -> (str, u64) fails { Error } {
+    if at >= payload.len() { fail Error.BadLength }
+    let count = payload[at].to_u64()
+    let start = at + 1u64
+    let byte_len = count * 2u64
+    if byte_len > payload.len() - start { fail Error.BadLength }
+    if count == 0u64 { return ("", start) }
+
+    let units = Vec.with_capacity<u16>(count)
+    for i in 0..count {
+        units.push(std.bytes.load_u16_le(payload, start + i * 2u64))
+    }
+    if units.len() > 0u64 && units[units.len() - 1u64] == 0u16 {
+        let _ = units.pop() ?? 0u16
+    }
+    (std.utf16.utf16_to_utf8_lossy(units.view_of()), start + byte_len)
+}
+
+pub fn decode_object_info(payload: [u8]) -> ObjectInfo fails { Error } {
+    if payload.len() < 52u64 { fail Error.BadLength }
+    let filename_read = read_mtp_string(payload, 52u64)?
+    let (filename, capture_at) = move filename_read
+    let capture_read = read_mtp_string(payload, capture_at)?
+    let (capture_date, modified_at) = move capture_read
+    let modified_read = read_mtp_string(payload, modified_at)?
+    let (modified_date, keywords_at) = move modified_read
+    let keywords_read = read_mtp_string(payload, keywords_at)?
+    let (_, end) = move keywords_read
+    if end > payload.len() { fail Error.BadLength }
+
+    ObjectInfo {
+        storage: std.bytes.load_u32_le(payload, 0u64),
+        format: std.bytes.load_u16_le(payload, 4u64),
+        compressed_size: std.bytes.load_u32_le(payload, 8u64),
+        parent: std.bytes.load_u32_le(payload, 38u64),
+        association_type: std.bytes.load_u16_le(payload, 42u64),
+        filename: move filename,
+        capture_date: move capture_date,
+        modified_date: move modified_date,
+    }
+}
+
+pub fn get_object_info(tx: u32, handle: u32) -> ObjectInfo needs { warpwire.usb.Link } fails { Error } {
+    let payload = transact_data_in(op_get_object_info, tx, [handle])?
+    decode_object_info(payload.view_of())?
+}

@@ -22,6 +22,24 @@ pub struct TransferProgress {
     pub state: TransferState = TransferState.Queued
 }
 
+
+/// One browsable MTP object in transfer/UI neutral form.
+pub struct FileEntry {
+    pub handle: u32
+    pub name: str
+    pub size: u64
+    pub is_dir: bool
+}
+
+pub fn format_size(bytes: u64) -> str {
+    if bytes < 1024u64 { return "${bytes} B" }
+    let kib = bytes / 1024u64
+    if kib < 1024u64 { return "${kib} KiB" }
+    let mib = kib / 1024u64
+    if mib < 1024u64 { return "${mib} MiB" }
+    "${mib / 1024u64} GiB"
+}
+
 pub fn percent(p: TransferProgress) -> u64 {
     if p.bytes_total == 0u64 { return 0u64 }
     std.num.min(100u64, (p.bytes_done * 100u64) / p.bytes_total)

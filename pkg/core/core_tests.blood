@@ -7,3 +7,10 @@ test "progress percent is zero when total is unknown" {
 test "progress percent uses byte ratio" {
     assert percent(TransferProgress { bytes_done: 25, bytes_total: 100 }) == 25u64
 }
+
+
+test "formats byte counts into compact binary units" {
+    assert format_size(999u64) == "999 B"
+    assert format_size(2048u64) == "2 KiB"
+    assert format_size(3u64 * 1024u64 * 1024u64) == "3 MiB"
+}

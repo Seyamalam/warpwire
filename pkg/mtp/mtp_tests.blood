@@ -123,3 +123,50 @@ test "reads object handles for a storage folder" {
     let writes = std.sync.Shared.with_mutex<ScriptState, u64>(state, |mut st: ScriptState| -> u64 { st.writes })
     assert writes == 1u64
 }
+
+fn push_mtp_text(mut out: std.bytes.Bytes, text: str) {
+    let units = std.utf16.utf8_to_utf16(text)
+    out.push_byte((units.len() + 1u64).to_u8())
+    for unit in units { out.push_u16_le(unit) }
+    out.push_u16_le(0u16)
+}
+
+fn object_info_payload(storage: u32, format: u16, size: u32, parent: u32, association_type: u16, name: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_u32_le(storage)
+    out.push_u16_le(format)
+    out.push_u16_le(0u16)
+    out.push_u32_le(size)
+    out.push_u16_le(0u16)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(parent)
+    out.push_u16_le(association_type)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    push_mtp_text(mut out, name)
+    push_mtp_text(mut out, "20260101T000000")
+    push_mtp_text(mut out, "20260102T000000")
+    push_mtp_text(mut out, "")
+    out.into_vec()
+}
+
+test "decodes object info through the data phase" {
+    let payload = object_info_payload(0x00010001u32, object_format_association, 0u32, 0xffffffffu32, 1u16, "DCIM")
+    let data = data_bytes(op_get_object_info, 4, payload.view_of())
+    let done = response_bytes(response_ok, 4, [])
+    let state = std.sync.Shared.new_mutex<ScriptState>(ScriptState { reads: [done, data] })
+    defer std.sync.Shared.release_mutex<ScriptState>(move state)
+    provide { ScriptedLink(state) } {
+        let info = get_object_info(4, 0x11u32)?
+        assert info.storage == 0x00010001u32
+        assert info.format == object_format_association
+        assert info.parent == 0xffffffffu32
+        assert info.filename == "DCIM"
+        assert info.is_dir()
+    }
+}

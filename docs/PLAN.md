@@ -5,40 +5,45 @@
 - [x] choose architecture and module seams;
 - [x] initialize repository;
 - [x] document speed and dependency rules;
-- [ ] publish public GitHub repository;
-- [ ] establish Blood workspace verification loop.
+- [x] publish public GitHub repository;
+- [x] establish Blood workspace verification loop.
 
 ## Phase 1 — protocol tracer bullet
 
-- [ ] encode and decode MTP containers;
-- [ ] implement operation/response sequencing over a fake link;
-- [ ] implement OpenSession, CloseSession, GetDeviceInfo, GetStorageIDs;
-- [ ] implement object handle enumeration and compact object metadata;
+- [x] encode and decode MTP containers;
+- [x] implement operation/response sequencing over a fake link;
+- [x] implement OpenSession, CloseSession, GetStorageIDs;
+- [ ] implement GetDeviceInfo decoding;
+- [x] implement object handle enumeration and compact object metadata;
 - [ ] implement GetObject and SendObject streaming shape;
 - [ ] benchmark codec allocation behavior.
 
 ## Phase 2 — macOS USB transport
 
-- [ ] compile a direct IOKit shim inside the app binary;
-- [ ] enumerate MTP-class USB devices;
+- [x] compile a direct IOKit shim inside the app binary;
+- [x] enumerate MTP-class USB devices;
 - [ ] match Android vendor/product devices that do not expose a clean MTP class;
-- [ ] claim interface and discover bulk/control/interrupt endpoints;
-- [ ] implement synchronous transfer primitives first, then async completion if profitable;
+- [x] claim interface and discover bulk endpoints;
+- [ ] discover and use the interrupt/event endpoint;
+- [x] implement synchronous transfer primitives first;
+- [ ] move USB work onto a worker completion model so the UI thread never waits;
 - [ ] implement reset/cancel/disconnect recovery.
 
 ## Phase 3 — thin vertical slice
 
-- [ ] detect attached Android device;
-- [ ] open MTP session;
-- [ ] read device and storage information;
-- [ ] list root objects;
+- [x] detect attached Android device class/interface;
+- [x] open MTP session;
+- [x] read storage identifiers;
+- [ ] read device identity and storage descriptions;
+- [x] list root objects;
 - [ ] download one file;
 - [ ] upload one file;
 - [ ] verify clean reconnect behavior.
 
 ## Phase 4 — native interface
 
-- [ ] connection screen with device identity and state;
+- [x] connection screen with device state;
+- [ ] device identity and storage detail screen;
 - [ ] dual-pane or single-pane browser with keyboard-first navigation;
 - [ ] transfer queue with live throughput, ETA, pause/cancel;
 - [ ] drag/drop import/export;
