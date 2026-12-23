@@ -7,6 +7,7 @@ enum Msg {
     Pull { index: u64 }
     Open { index: u64 }
     Push
+    Cancel
     SetUploadPath { value: str }
 }
 
@@ -18,8 +19,8 @@ enum WorkerJob {
 
 enum WorkerEvent {
     ScanDone { report: ScanReport }
-    TransferProgress { done: u64, total: u64 }
-    TransferDone { ok: bool, path: str, bytes: u64, message: str }
+    TransferProgress { done: u64, total: u64, rate: u64 }
+    TransferDone { ok: bool, path: str, bytes: u64, message: str, cancelled: bool, rate: u64 }
 }
 
 struct ScanReport {
@@ -54,6 +55,8 @@ struct ShellState {
     download_dir: str = "Downloads/Warpwire"
     upload_path: str = ""
     transfer_status: str = "Choose a file in the device root to pull it into Downloads/Warpwire."
+    transfer_rate: u64 = 0
+    cancelling: bool = false
 }
 
 fn report(move status: str, move detail: str, parent: u32) -> ScanReport {
@@ -191,14 +194,26 @@ fn scan_device(parent: u32) -> ScanReport needs { warpwire.usb.macos.Shim } {
     }
 }
 
-fn send_pull_done(
+priv fn send_transfer_done(
+    reports: std.sync.Sink<WorkerEvent>,
+    ok: bool,
+    move path: str,
+    bytes: u64,
+    move message: str,
+    cancelled: bool,
+    rate: u64,
+) {
+    let _ = reports.send(WorkerEvent.TransferDone { ok, path: move path, bytes, message: move message, cancelled, rate })
+}
+
+priv fn send_pull_done(
     reports: std.sync.Sink<WorkerEvent>,
     ok: bool,
     move path: str,
     bytes: u64,
     move message: str,
 ) {
-    let _ = reports.send(WorkerEvent.TransferDone { ok, path: move path, bytes, message: move message })
+    send_transfer_done(reports, ok, move path, bytes, move message, false, 0u64)
 }
 
 fn pull_destination(move filename: str, dir: str) -> Result<str, u8> needs { std.sys.Fs } {
@@ -218,7 +233,8 @@ fn perform_pull(
     move name: str,
     move dir: str,
     reports: std.sync.Sink<WorkerEvent>,
-) needs { warpwire.usb.macos.Shim, std.sys.Fs } {
+    cancel: std.sync.Shared<std.sync.Atomic<u8>>,
+) needs { warpwire.usb.macos.Shim, std.sys.Fs, std.sys.Clock } {
     let safe_name = warpwire.core.safe_filename(name)
     let destination_result = pull_destination(safe_name, dir)
     let path = match move destination_result {
@@ -253,17 +269,39 @@ fn perform_pull(
             return
         }
 
+        let started = std.sys.Clock.now()
+        let latest: u64 = 0u64
         let bytes_result: Result<u64, u8> = try {
-            .Ok(warpwire.core.pull_object_progress(2u32, handle, path, |done: u64| -> () {
-                let _ = reports.try_send(WorkerEvent.TransferProgress { done, total: size })
+            .Ok(warpwire.core.pull_object_progress_cancel(2u32, handle, path, cancel, |done: u64| -> () {
+                latest = done
+                let elapsed = std.sys.Clock.now() - started
+                let rate = warpwire.core.bytes_per_second(done, elapsed)
+                let _ = reports.try_send(WorkerEvent.TransferProgress { done, total: size, rate })
             })?)
         } catch {
             _ => .Err(1u8),
         }
-        let _ = warpwire.mtp.transact(warpwire.mtp.op_close_session, 3u32, []) ?? warpwire.mtp.Response { code: 0u16, tx: 0u32, params: [] }
         match move bytes_result {
-            .Ok(bytes) => send_pull_done(reports, true, move path, bytes, "Download complete."),
-            .Err(_) => send_pull_done(reports, false, move path, 0u64, "The download failed or was interrupted."),
+            .Ok(bytes) => {
+                let _ = warpwire.mtp.transact(warpwire.mtp.op_close_session, 3u32, []) ?? warpwire.mtp.Response { code: 0u16, tx: 0u32, params: [] }
+                let rate = warpwire.core.bytes_per_second(bytes, std.sys.Clock.now() - started)
+                send_transfer_done(reports, true, move path, bytes, "Download complete.", false, rate)
+            }
+            .Err(_) => {
+                let cancelled = warpwire.core.cancellation_requested(cancel)
+                if cancelled {
+                    let cancel_result: Result<(), warpwire.usb.Error> = try {
+                        warpwire.usb.Link.cancel()?
+                        .Ok(())
+                    } catch {
+                        e => .Err(e),
+                    }
+                    let _ = move cancel_result
+                }
+                let message = if cancelled { "Download cancelled." } else { "The download failed or was interrupted." }
+                let rate = warpwire.core.bytes_per_second(latest, std.sys.Clock.now() - started)
+                send_transfer_done(reports, false, move path, latest, move message, cancelled, rate)
+            }
         }
     }
 }
@@ -273,7 +311,8 @@ fn perform_push(
     parent: u32,
     storage: u32,
     reports: std.sync.Sink<WorkerEvent>,
-) needs { warpwire.usb.macos.Shim, std.sys.Fs } {
+    cancel: std.sync.Shared<std.sync.Atomic<u8>>,
+) needs { warpwire.usb.macos.Shim, std.sys.Fs, std.sys.Clock } {
     let filename_result: Result<str, u8> = try {
         .Ok(std.path.file_name(path)?)
     } catch {
@@ -323,22 +362,44 @@ fn perform_push(
             return
         }
 
+        let started = std.sys.Clock.now()
+        let latest: u64 = 0u64
         let handle_result: Result<u32, u8> = try {
-            .Ok(warpwire.core.push_object_progress(2u32, storage, parent, path, move name, |done: u64| -> () {
-                let _ = reports.try_send(WorkerEvent.TransferProgress { done, total: size })
+            .Ok(warpwire.core.push_object_progress_cancel(2u32, storage, parent, path, move name, cancel, |done: u64| -> () {
+                latest = done
+                let elapsed = std.sys.Clock.now() - started
+                let rate = warpwire.core.bytes_per_second(done, elapsed)
+                let _ = reports.try_send(WorkerEvent.TransferProgress { done, total: size, rate })
             })?)
         } catch {
             _ => .Err(1u8),
         }
-        let _ = warpwire.mtp.transact(warpwire.mtp.op_close_session, 4u32, []) ?? warpwire.mtp.Response { code: 0u16, tx: 0u32, params: [] }
         match move handle_result {
-            .Ok(_) => send_pull_done(reports, true, move path, size, "Upload complete."),
-            .Err(_) => send_pull_done(reports, false, move path, 0u64, "The upload failed or was interrupted."),
+            .Ok(_) => {
+                let _ = warpwire.mtp.transact(warpwire.mtp.op_close_session, 4u32, []) ?? warpwire.mtp.Response { code: 0u16, tx: 0u32, params: [] }
+                let rate = warpwire.core.bytes_per_second(size, std.sys.Clock.now() - started)
+                send_transfer_done(reports, true, move path, size, "Upload complete.", false, rate)
+            }
+            .Err(_) => {
+                let cancelled = warpwire.core.cancellation_requested(cancel)
+                if cancelled {
+                    let cancel_result: Result<(), warpwire.usb.Error> = try {
+                        warpwire.usb.Link.cancel()?
+                        .Ok(())
+                    } catch {
+                        e => .Err(e),
+                    }
+                    let _ = move cancel_result
+                }
+                let message = if cancelled { "Upload cancelled." } else { "The upload failed or was interrupted." }
+                let rate = warpwire.core.bytes_per_second(latest, std.sys.Clock.now() - started)
+                send_transfer_done(reports, false, move path, latest, move message, cancelled, rate)
+            }
         }
     }
 }
 
-fn scan_worker(move jobs: std.sync.Receiver<WorkerJob>, move reports: std.sync.Sink<WorkerEvent>) needs { warpwire.usb.macos.Shim, std.sys.Fs } {
+fn scan_worker(move jobs: std.sync.Receiver<WorkerJob>, move reports: std.sync.Sink<WorkerEvent>, move cancel: std.sync.Shared<std.sync.Atomic<u8>>) needs { warpwire.usb.macos.Shim, std.sys.Fs, std.sys.Clock } {
     let open = true
     while open {
         let job: Result<WorkerJob, std.sync.ChannelClosed> = try {
@@ -353,13 +414,14 @@ fn scan_worker(move jobs: std.sync.Receiver<WorkerJob>, move reports: std.sync.S
                     let report = scan_device(parent)
                     let _ = reports.send(WorkerEvent.ScanDone { report: move report })
                 }
-                WorkerJob.Pull { handle, name, size, dir } => perform_pull(handle, size, move name, move dir, reports),
-                WorkerJob.Push { path, parent, storage } => perform_push(move path, parent, storage, reports),
+                WorkerJob.Pull { handle, name, size, dir } => perform_pull(handle, size, move name, move dir, reports, cancel),
+                WorkerJob.Push { path, parent, storage } => perform_push(move path, parent, storage, reports, cancel),
             },
         }
     }
     std.sync.Receiver.release(move jobs)
     std.sync.Sink.release(move reports)
+    std.sync.Shared.release_atomic<u8>(move cancel)
 }
 
 fn draw(s: ShellState, mut v: ui.View<Msg>) {
@@ -410,6 +472,13 @@ fn draw(s: ShellState, mut v: ui.View<Msg>) {
                 v.text("transfer-state", "${pct}% of ${warpwire.core.format_size(s.progress.bytes_total)}", muted)
             }
             v.text("transfer-detail", s.transfer_status, muted)
+            if s.progress.state == warpwire.core.TransferState.Running {
+                v.row("transfer-actions", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    v.text("transfer-rate", "${warpwire.core.format_size(s.transfer_rate)}/s", muted)
+                    v.space()
+                    ui.kit.button(mut v, "cancel", if s.cancelling { "Cancelling" } else { "Cancel" }, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 8.0 }, .Dark, Msg.Cancel)
+                }
+            }
             v.row("upload-row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
                 v.field("upload-path", "Local file path to push…", s.upload_path, ui.FieldSpec { w: .Fill, h: .Fixed(30.0) }, |move text| Msg.SetUploadPath { value: move text })
                 ui.kit.button(mut v, "push", "Push", ui.kit.ButtonStyle { kind: .Secondary, size: .Md, radius: 8.0 }, .Dark, Msg.Push)
@@ -463,7 +532,7 @@ fn downloads_dir() -> str needs { std.sys.Env } {
     std.path.join(home, "Downloads/Warpwire")
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     provide { ui.WindowHost } {
         provide { warpwire.usb.macos.Shim } {
             provide { std.tasks.PoolTasks } {
@@ -477,13 +546,16 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs } {
                 defer std.sync.Sink.release(move report_sink)
                 let job_receiver = jobs.with_receiver(|r: std.sync.Receiver<WorkerJob>| -> std.sync.Receiver<WorkerJob> { r.share() })
                 defer std.sync.Receiver.release(move job_receiver)
+                let cancel_flag = std.sync.Shared.new_atomic<u8>(0u8)
+                defer std.sync.Shared.release_atomic<u8>(move cancel_flag)
 
                 let initial_state = ShellState { download_dir: downloads_dir() }
                 scope {
                     let worker = fork {
                         let worker_jobs = job_receiver.share()
                         let worker_reports = report_sink.share()
-                        scan_worker(move worker_jobs, move worker_reports)
+                        let worker_cancel = cancel_flag.share()
+                        scan_worker(move worker_jobs, move worker_reports, move worker_cancel)
                     }
                     let code = ui.app.run("Warpwire", 760.0, 560.0, move initial_state, draw,
                         { mut s, move msg, mut cmds =>
@@ -503,15 +575,18 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs } {
                                         if move incoming is .Ok(event) {
                                             match move event {
                                                 WorkerEvent.ScanDone { report } => apply_report(mut s, move report),
-                                                WorkerEvent.TransferProgress { done, total } => {
+                                                WorkerEvent.TransferProgress { done, total, rate } => {
                                                     s.progress.bytes_done = done
                                                     s.progress.bytes_total = total
                                                     s.progress.state = warpwire.core.TransferState.Running
+                                                    s.transfer_rate = rate
                                                 }
-                                                WorkerEvent.TransferDone { ok, path, bytes, message } => {
+                                                WorkerEvent.TransferDone { ok, path, bytes, message, cancelled, rate } => {
                                                     s.progress.bytes_done = bytes
-                                                    s.progress.state = if ok { warpwire.core.TransferState.Done } else { warpwire.core.TransferState.Failed }
-                                                    s.transfer_status = if ok { "${message} ${path}" } else { move message }
+                                                    s.progress.state = if cancelled { warpwire.core.TransferState.Cancelled } else if ok { warpwire.core.TransferState.Done } else { warpwire.core.TransferState.Failed }
+                                                    s.transfer_status = if ok { "${message} ${path} — ${warpwire.core.format_size(rate)}/s" } else { move message }
+                                                    s.transfer_rate = rate
+                                                    s.cancelling = false
                                                 }
                                             }
                                         } else {
@@ -564,7 +639,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs } {
                                             if is_dir {
                                                 s.transfer_status = "Folder navigation is not implemented yet."
                                             } else {
+                                                warpwire.core.set_cancellation(cancel_flag, 0u8)
                                                 s.progress = warpwire.core.TransferProgress { bytes_done: 0u64, bytes_total: size, state: warpwire.core.TransferState.Running }
+                                                s.transfer_rate = 0u64
+                                                s.cancelling = false
                                                 s.transfer_status = "Downloading $name"
                                                 let _ = job_sink.try_send(WorkerJob.Pull { handle, name: move name, size, dir: s.download_dir.clone() })
                                                 cmds.after(std.time.millis(50i64), Msg.Poll)
@@ -580,11 +658,21 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs } {
                                             s.transfer_status = "Enter a local file path first."
                                         } else {
                                             let path = s.upload_path.clone()
+                                            warpwire.core.set_cancellation(cancel_flag, 0u8)
                                             s.progress = warpwire.core.TransferProgress { bytes_done: 0u64, bytes_total: 0u64, state: warpwire.core.TransferState.Running }
+                                            s.transfer_rate = 0u64
+                                            s.cancelling = false
                                             s.transfer_status = "Uploading $path"
                                             let _ = job_sink.try_send(WorkerJob.Push { path: move path, parent: s.current_parent, storage: s.storage })
                                             cmds.after(std.time.millis(50i64), Msg.Poll)
                                         }
+                                    }
+                                }
+                                Msg.Cancel => {
+                                    if s.progress.state == warpwire.core.TransferState.Running {
+                                        warpwire.core.set_cancellation(cancel_flag, 1u8)
+                                        s.cancelling = true
+                                        s.transfer_status = "Cancelling after the current USB chunk…"
                                     }
                                 }
                                 Msg.SetUploadPath { value } => s.upload_path = move value,

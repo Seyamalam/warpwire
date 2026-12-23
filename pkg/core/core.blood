@@ -22,6 +22,29 @@ pub struct TransferProgress {
     pub state: TransferState = TransferState.Queued
 }
 
+@derive(Copy)
+pub enum TransferError {
+    Cancelled
+}
+
+pub fn cancellation_requested(cancel: std.sync.Shared<std.sync.Atomic<u8>>) -> bool {
+    std.sync.Shared.with<std.sync.Atomic<u8>, u8>(cancel, |a: std.sync.Atomic<u8>| -> u8 {
+        std.sync.Atomic.load<u8>(a, std.sync.Ordering.Acquire)
+    }) != 0u8
+}
+
+pub fn set_cancellation(cancel: std.sync.Shared<std.sync.Atomic<u8>>, value: u8) {
+    std.sync.Shared.with<std.sync.Atomic<u8>, ()>(cancel, |a: std.sync.Atomic<u8>| {
+        std.sync.Atomic.store<u8>(a, value, std.sync.Ordering.Release)
+    })
+}
+
+pub fn bytes_per_second(bytes: u64, elapsed_ns: u64) -> u64 {
+    if bytes == 0u64 || elapsed_ns == 0u64 { return 0u64 }
+    if bytes > std.u64.MAX / 1_000_000_000u64 { return bytes / std.num.max(1u64, elapsed_ns / 1_000_000_000u64) }
+    bytes * 1_000_000_000u64 / elapsed_ns
+}
+
 
 /// One browsable MTP object in transfer/UI neutral form.
 pub struct FileEntry {
@@ -58,36 +81,50 @@ pub fn safe_filename(name: str) -> str {
 
 /// Downloads one MTP object directly into a local file. Payload bytes stream through
 /// 256 KiB protocol chunks and are written as they arrive rather than buffered whole.
-pub fn pull_object_progress(
+pub fn pull_object_progress_cancel(
     tx: u32,
     handle: u32,
     path: str,
+    cancel: std.sync.Shared<std.sync.Atomic<u8>>,
     on_progress: |u64| -> () from { on_progress },
-) -> u64 needs { warpwire.usb.Link, std.sys.Fs } fails { warpwire.mtp.Error, std.sys.IoError } {
+) -> u64 needs { warpwire.usb.Link, std.sys.Fs } fails { warpwire.mtp.Error, std.sys.IoError, TransferError } {
     let fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
     defer std.sys.Fs.close_quiet(move fd)
     let done: u64 = 0u64
     warpwire.mtp.get_object_stream(tx, handle, |chunk: [u8]| -> () {
+        if cancellation_requested(cancel) { fail TransferError.Cancelled }
         std.sys.Fs.write_all(fd, chunk)?
         done += chunk.len()
         on_progress(done)
     })?
 }
 
-pub fn pull_object(tx: u32, handle: u32, path: str) -> u64 needs { warpwire.usb.Link, std.sys.Fs } fails { warpwire.mtp.Error, std.sys.IoError } {
+pub fn pull_object_progress(
+    tx: u32,
+    handle: u32,
+    path: str,
+    on_progress: |u64| -> () from { on_progress },
+) -> u64 needs { warpwire.usb.Link, std.sys.Fs } fails { warpwire.mtp.Error, std.sys.IoError, TransferError } {
+    let cancel = std.sync.Shared.new_atomic<u8>(0u8)
+    defer std.sync.Shared.release_atomic<u8>(move cancel)
+    pull_object_progress_cancel(tx, handle, path, cancel, on_progress)?
+}
+
+pub fn pull_object(tx: u32, handle: u32, path: str) -> u64 needs { warpwire.usb.Link, std.sys.Fs } fails { warpwire.mtp.Error, std.sys.IoError, TransferError } {
     pull_object_progress(tx, handle, path, |_done: u64| -> () {})?
 }
 
 /// Uploads one local file as a child object. `tx` is used for SendObjectInfo and
 /// `tx + 1` for SendObject; the allocated MTP object handle is returned.
-pub fn push_object_progress(
+pub fn push_object_progress_cancel(
     tx: u32,
     storage: u32,
     parent: u32,
     path: str,
     move filename: str,
+    cancel: std.sync.Shared<std.sync.Atomic<u8>>,
     on_progress: |u64| -> () from { on_progress },
-) -> u32 needs { warpwire.usb.Link, std.sys.Fs } fails { warpwire.mtp.Error, std.sys.IoError } {
+) -> u32 needs { warpwire.usb.Link, std.sys.Fs } fails { warpwire.mtp.Error, std.sys.IoError, TransferError } {
     let stat = std.sys.Fs.stat(path)?
     if stat.len > std.u32.MAX.to_u64() - 12u64 { fail warpwire.mtp.Error.BadLength }
     let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
@@ -106,6 +143,7 @@ pub fn push_object_progress(
     let allocated = warpwire.mtp.send_object_info(tx, storage, parent, info)?
     let done: u64 = 0u64
     warpwire.mtp.send_object_stream(tx + 1u32, stat.len, |mut buf: std.bytes.Bytes| -> bool {
+        if cancellation_requested(cancel) { fail TransferError.Cancelled }
         let n = std.sys.Fs.read_some(fd, mut buf)?
         if n > 0u64 {
             done += n
@@ -116,6 +154,19 @@ pub fn push_object_progress(
     allocated.handle
 }
 
-pub fn push_object(tx: u32, storage: u32, parent: u32, path: str, move filename: str) -> u32 needs { warpwire.usb.Link, std.sys.Fs } fails { warpwire.mtp.Error, std.sys.IoError } {
+pub fn push_object_progress(
+    tx: u32,
+    storage: u32,
+    parent: u32,
+    path: str,
+    move filename: str,
+    on_progress: |u64| -> () from { on_progress },
+) -> u32 needs { warpwire.usb.Link, std.sys.Fs } fails { warpwire.mtp.Error, std.sys.IoError, TransferError } {
+    let cancel = std.sync.Shared.new_atomic<u8>(0u8)
+    defer std.sync.Shared.release_atomic<u8>(move cancel)
+    push_object_progress_cancel(tx, storage, parent, path, move filename, cancel, on_progress)?
+}
+
+pub fn push_object(tx: u32, storage: u32, parent: u32, path: str, move filename: str) -> u32 needs { warpwire.usb.Link, std.sys.Fs } fails { warpwire.mtp.Error, std.sys.IoError, TransferError } {
     push_object_progress(tx, storage, parent, path, move filename, |_done: u64| -> () {})?
 }

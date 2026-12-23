@@ -137,3 +137,32 @@ test "pull progress reports cumulative written bytes" {
         }
     }
 }
+
+test "cancel flag interrupts a streaming pull before payload bytes are written" {
+    let payload = std.bytes.of_str("cancel these bytes")
+    let data = test_data_bytes(warpwire.mtp.op_get_object, 7u32, payload.view_of())
+    let done = test_response_bytes(warpwire.mtp.response_ok, 7u32, [])
+    let state = std.sync.Shared.new_mutex<CoreLinkState>(CoreLinkState { reads: [done, data] })
+    defer std.sync.Shared.release_mutex<CoreLinkState>(move state)
+    provide { std.sys.MemFs } {
+        provide { CoreScriptedLink(state) } {
+            let cancel = std.sync.Shared.new_atomic<u8>(1u8)
+            defer std.sync.Shared.release_atomic<u8>(move cancel)
+            let cancelled = try {
+                let _ = pull_object_progress_cancel(7u32, 0x99u32, "/cancel.bin", cancel, |_n: u64| -> () {})?
+                false
+            } catch {
+                TransferError.Cancelled => true,
+                _ => ?,
+            }
+            assert cancelled
+            assert std.sys.Fs.read("/cancel.bin")?.is_empty()
+        }
+    }
+}
+
+test "bytes per second uses nanosecond elapsed time" {
+    assert bytes_per_second(1_000u64, 1_000_000_000u64) == 1_000u64
+    assert bytes_per_second(1_000u64, 500_000_000u64) == 2_000u64
+    assert bytes_per_second(1_000u64, 0u64) == 0u64
+}

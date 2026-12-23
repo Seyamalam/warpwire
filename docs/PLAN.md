@@ -27,7 +27,8 @@
 - [ ] discover and use the interrupt/event endpoint;
 - [x] implement synchronous transfer primitives first;
 - [x] move USB work onto a worker completion model so the UI thread never waits;
-- [ ] implement reset/cancel/disconnect recovery.
+- [x] implement cooperative transfer cancellation and fresh-claim reconnect recovery;
+- [ ] implement USB reset/stall recovery and hotplug-aware disconnect handling.
 
 ## Phase 3 — thin vertical slice
 
@@ -45,7 +46,8 @@
 - [x] connection screen with device state;
 - [ ] device identity and storage detail screen;
 - [ ] dual-pane or single-pane browser with keyboard-first navigation;
-- [ ] transfer queue with live throughput, ETA, pause/cancel;
+- [ ] transfer queue with ETA, pause, and multiple queued items;
+- [x] live throughput display and cooperative cancel for the active transfer;
 - [ ] drag/drop import/export;
 - [ ] virtualized large-directory browsing;
 - [ ] polished empty/error/offline states.
