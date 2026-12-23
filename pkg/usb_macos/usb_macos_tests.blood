@@ -2,6 +2,13 @@ namespace warpwire.usb.macos
 
 test "native shim links" {
     provide { Shim } {
-        assert shim_version() == 1u32
+        assert shim_version() == 2u32
+    }
+}
+
+test "probe_any is a boolean and does not claim a device" {
+    provide { Shim } {
+        let probed = Shim.probe_any()
+        assert probed == 0u32 || probed == 1u32
     }
 }

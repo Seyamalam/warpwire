@@ -1,5 +1,74 @@
 namespace warpwire
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out("warpwire: wired Android transfer, built for speed\n")?
+@derive(Copy)
+enum ConnectOutcome {
+    ClaimFailed
+    SessionFailed
+    StorageFailed
+    Ready { storages: u64 }
+}
+
+fn say(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(line) ?? ()
+}
+
+fn connect_and_probe() -> ConnectOutcome needs { warpwire.usb.macos.Shim, std.sys.Stdio } {
+    let opened: Result<warpwire.usb.macos.Device, warpwire.usb.Error> = try {
+        .Ok(warpwire.usb.macos.open_first()?)
+    } catch {
+        e => .Err(e)
+    }
+    let device = match move opened {
+        .Ok(d) => d,
+        .Err(_) => return ConnectOutcome.ClaimFailed,
+    }
+
+    let info_result: Result<warpwire.usb.macos.DeviceInfo, warpwire.usb.Error> = try {
+        .Ok(warpwire.usb.macos.device_info(device)?)
+    } catch {
+        e => .Err(e)
+    }
+    if info_result is .Ok(info) {
+        say("warpwire: claimed USB device ${info.vendor_id}:${info.product_id} on interface ${info.interface_number}\n")
+    } else {
+        say("warpwire: USB device metadata could not be read\n")
+    }
+
+    provide { warpwire.usb.macos.DeviceLink(move device) } {
+        let session_result: Result<warpwire.mtp.Response, warpwire.mtp.Error> = try {
+            .Ok(warpwire.mtp.transact(warpwire.mtp.op_open_session, 1, [1u32])?)
+        } catch {
+            e => .Err(e)
+        }
+        if session_result is .Err(_) { return ConnectOutcome.SessionFailed }
+
+        let storage_result: Result<Vec<u32>, warpwire.mtp.Error> = try {
+            .Ok(warpwire.mtp.get_storage_ids(2)?)
+        } catch {
+            e => .Err(e)
+        }
+        match move storage_result {
+            .Err(_) => ConnectOutcome.StorageFailed,
+            .Ok(storages) => {
+                let count = storages.len()
+                let _ = warpwire.mtp.transact(warpwire.mtp.op_close_session, 3, []) ?? warpwire.mtp.Response { code: 0u16, tx: 0u32, params: [] }
+                ConnectOutcome.Ready { storages: count }
+            },
+        }
+    }
+}
+
+pub fn main() needs { std.sys.Stdio } {
+    provide { warpwire.usb.macos.Shim } {
+        if !warpwire.usb.macos.probe_any() {
+            say("warpwire: no wired MTP device detected\n")
+            return
+        }
+        match connect_and_probe() {
+            ConnectOutcome.ClaimFailed => say("warpwire: an MTP interface was detected, but it could not be claimed\n"),
+            ConnectOutcome.SessionFailed => say("warpwire: MTP open-session failed\n"),
+            ConnectOutcome.StorageFailed => say("warpwire: MTP storage discovery failed\n"),
+            ConnectOutcome.Ready { storages } => say("warpwire: thin vertical slice completed; ${storages} storage target(s) visible\n"),
+        }
+    }
 }

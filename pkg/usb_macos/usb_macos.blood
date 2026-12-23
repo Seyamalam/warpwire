@@ -1,9 +1,124 @@
 namespace warpwire.usb.macos
 
-extern service Shim {
+priv const STATUS_OK: u32 = 0u32
+priv const STATUS_NOT_FOUND: u32 = 1u32
+priv const STATUS_TIMEOUT: u32 = 3u32
+priv const STATUS_STALLED: u32 = 4u32
+priv const STATUS_CLOSED: u32 = 5u32
+priv const DEFAULT_TIMEOUT_MS: u32 = 5000u32
+
+/// Low-level Apple IOKit ABI. This is deliberately synchronous and narrow: the
+/// transport core chooses which worker thread owns it, while endpoint claiming,
+/// timeout handling, stall reporting, and pipe cancellation stay in native code.
+pub extern service Shim {
+    @target(os = "macos")
     fn version() -> u32 = "warpwire_usb_shim_version"
+
+    @target(os = "macos")
+    fn probe_any() -> u32 = "warpwire_usb_probe_any"
+
+    @target(os = "macos")
+    fn open_first(mut out_handle: u64) -> u32 = "warpwire_usb_open_first"
+
+    @target(os = "macos")
+    fn close(handle: u64) = "warpwire_usb_close"
+
+    @target(os = "macos")
+    fn device_info(
+        handle: u64,
+        mut vendor_id: u16,
+        mut product_id: u16,
+        mut location_id: u32,
+        mut interface_number: u8,
+    ) -> u32 = "warpwire_usb_device_info"
+
+    @target(os = "macos")
+    fn write(handle: u64, bytes: [u8], timeout_ms: u32) -> u32 = "warpwire_usb_write"
+
+    @target(os = "macos")
+    fn read(handle: u64, mut bytes: [u8], mut out_len: u64, timeout_ms: u32) -> u32 = "warpwire_usb_read"
+
+    @target(os = "macos")
+    fn cancel(handle: u64) -> u32 = "warpwire_usb_cancel"
+}
+
+@derive(Copy)
+pub struct DeviceInfo {
+    pub vendor_id: u16 = 0
+    pub product_id: u16 = 0
+    pub location_id: u32 = 0
+    pub interface_number: u8 = 0
+}
+
+pub linear struct Device {
+    priv handle: u64 = 0
+}
+
+fn status_error(status: u32) -> warpwire.usb.Error {
+    if status == STATUS_TIMEOUT {
+        warpwire.usb.Error.Timeout
+    } else if status == STATUS_STALLED {
+        warpwire.usb.Error.Stalled
+    } else if status == STATUS_CLOSED || status == STATUS_NOT_FOUND {
+        warpwire.usb.Error.Closed
+    } else {
+        warpwire.usb.Error.IO
+    }
+}
+
+fn ensure_status(status: u32) fails { warpwire.usb.Error } {
+    if status != STATUS_OK { fail status_error(status) }
 }
 
 pub fn shim_version() -> u32 needs { Shim } {
     Shim.version()
+}
+
+/// Cheap non-opening probe used by the UI to distinguish "no wire/device" from
+/// a device that exists but cannot yet be claimed.
+pub fn probe_any() -> bool needs { Shim } {
+    Shim.probe_any() != 0u32
+}
+
+pub fn open_first() -> Device needs { Shim } fails { warpwire.usb.Error } {
+    let handle: u64 = 0u64
+    ensure_status(Shim.open_first(mut handle))?
+    if handle == 0u64 { fail warpwire.usb.Error.Closed }
+    Device { handle }
+}
+
+pub fn device_info(device: Device) -> DeviceInfo needs { Shim } fails { warpwire.usb.Error } {
+    let vendor_id: u16 = 0u16
+    let product_id: u16 = 0u16
+    let location_id: u32 = 0u32
+    let interface_number: u8 = 0u8
+    ensure_status(Shim.device_info(device.handle, mut vendor_id, mut product_id, mut location_id, mut interface_number))?
+    DeviceInfo { vendor_id, product_id, location_id, interface_number }
+}
+
+pub fn close_device(move device: Device) needs { Shim } {
+    let Device { handle } = move device
+    Shim.close(handle)
+}
+
+/// Live macOS USB transport behind the MTP-facing `warpwire.usb.Link` seam.
+pub layer DeviceLink(move opened: Device): warpwire.usb.Link needs { Shim } {
+    let device: Device = move opened
+    defer close_device(move device)
+
+    fn write(bytes: [u8]) fails { warpwire.usb.Error } {
+        ensure_status(Shim.write(device.handle, bytes, DEFAULT_TIMEOUT_MS))?
+    }
+
+    fn read(max: u64) -> Vec<u8> fails { warpwire.usb.Error } {
+        let raw = std.bytes.Bytes.zeroed(max)
+        let out_len: u64 = 0u64
+        ensure_status(Shim.read(device.handle, mut raw.slice_mut(0u64, max), mut out_len, DEFAULT_TIMEOUT_MS))?
+        raw.truncate(out_len)
+        raw.into_vec()
+    }
+
+    fn cancel() fails { warpwire.usb.Error } {
+        ensure_status(Shim.cancel(device.handle))?
+    }
 }

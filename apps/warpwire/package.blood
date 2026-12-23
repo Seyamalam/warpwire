@@ -2,7 +2,11 @@ Package {
     name: "warpwire"
     version: "0.1.0"
     entry: "warpwire.main"
+    ffi: Ffi { symbols: ["warpwire_usb_*"] }
     deps: [
-        Dep { name: "warpwire.core" }
+        Dep { name: "warpwire.core" },
+        Dep { name: "warpwire.mtp" },
+        Dep { name: "warpwire.usb" },
+        Dep { name: "warpwire.usb.macos", allow_ffi: true },
     ]
 }
