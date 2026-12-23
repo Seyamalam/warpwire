@@ -1,14 +1,14 @@
 namespace warpwire.usb
 
-/// A small transport seam behind which macOS USB and deterministic test adapters live.
-/// Implementations are synchronous at this layer; callers decide which worker thread owns them.
-service Link {
-    fn control_out(request: u8, value: u16, index: u16, payload: [u8]) -> u64 fails { Error }
-    fn bulk_out(bytes: [u8]) -> u64 fails { Error }
-    fn bulk_in(mut bytes: [u8]) -> u64 fails { Error }
+/// A deliberately small transport seam. MTP sees only reliable message writes and reads;
+/// endpoint choice, short-write handling, cancellation, and USB recovery stay inside adapters.
+pub service Link {
+    fn write(bytes: [u8]) fails { Error }
+    fn read(max: u64) -> Vec<u8> fails { Error }
     fn cancel() fails { Error }
 }
 
+@derive(Copy)
 pub enum Error {
     Closed
     Timeout

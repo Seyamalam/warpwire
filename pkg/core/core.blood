@@ -1,5 +1,6 @@
 namespace warpwire.core
 
+@derive(Copy)
 pub enum TransferDirection {
     Pull
     Push

@@ -1,0 +1,125 @@
+namespace warpwire.mtp
+
+fn response_bytes(code: u16, tx: u32, params: [u32]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(12u64 + params.len() * 4u64)
+    out.push_u32_le(12u32 + params.len().to_u32() * 4u32)
+    out.push_u16_le(container_response)
+    out.push_u16_le(code)
+    out.push_u32_le(tx)
+    for p in params { out.push_u32_le(p) }
+    out.into_vec()
+}
+
+test "encodes an open session command container" {
+    let bytes = encode_command(op_open_session, 1, [1u32])
+    assert bytes.len() == 16u64
+    assert std.bytes.load_u32_le(bytes.view_of(), 0) == 16u32
+    assert std.bytes.load_u16_le(bytes.view_of(), 4) == container_command
+    assert std.bytes.load_u16_le(bytes.view_of(), 6) == op_open_session
+    assert std.bytes.load_u32_le(bytes.view_of(), 8) == 1u32
+    assert std.bytes.load_u32_le(bytes.view_of(), 12) == 1u32
+}
+
+test "decodes an ok response container" {
+    let bytes = response_bytes(response_ok, 7, [3u32, 4u32])
+    let r = decode_response(bytes.view_of())?
+    assert r.code == response_ok
+    assert r.tx == 7u32
+    assert r.params.len() == 2u64
+    assert r.params[0] == 3u32
+    assert r.params[1] == 4u32
+}
+
+layer ReplyOkLink: warpwire.usb.Link {
+    fn write(bytes: [u8]) fails { warpwire.usb.Error } {
+        assert bytes.len() == 16u64
+        assert std.bytes.load_u16_le(bytes, 6) == op_open_session
+    }
+
+    fn read(max: u64) -> Vec<u8> fails { warpwire.usb.Error } {
+        response_bytes(response_ok, 1, [])
+    }
+
+    fn cancel() fails { warpwire.usb.Error } {}
+}
+
+test "transacts an open session operation over the link seam" {
+    provide { ReplyOkLink } {
+        let r = transact(op_open_session, 1, [1u32])?
+        assert r.code == response_ok
+        assert r.tx == 1u32
+        assert r.params.is_empty()
+    }
+}
+
+fn data_bytes(code: u16, tx: u32, payload: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(12u64 + payload.len())
+    out.push_u32_le(12u32 + payload.len().to_u32())
+    out.push_u16_le(container_data)
+    out.push_u16_le(code)
+    out.push_u32_le(tx)
+    out.push_bytes(payload)
+    out.into_vec()
+}
+
+fn u32_list_payload(xs: [u32]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(4u64 + xs.len() * 4u64)
+    out.push_u32_le(xs.len().to_u32())
+    for x in xs { out.push_u32_le(x) }
+    out.into_vec()
+}
+
+priv struct ScriptState {
+    reads: Vec<Vec<u8>>
+    writes: u64 = 0u64
+}
+
+priv layer ScriptedLink(state: std.sync.Shared<std.sync.Mutex<ScriptState>>): warpwire.usb.Link {
+    fn write(_bytes: [u8]) fails { warpwire.usb.Error } {
+        std.sync.Shared.with_mutex<ScriptState, ()>(state, |mut st: ScriptState| {
+            st.writes += 1u64
+        })
+    }
+
+    fn read(_max: u64) -> Vec<u8> fails { warpwire.usb.Error } {
+        let popped: Option<Vec<u8>> = std.sync.Shared.with_mutex<ScriptState, Option<Vec<u8>>>(state, |mut st: ScriptState| -> Option<Vec<u8>> {
+            if st.reads.is_empty() { .None } else { .Some(st.reads.pop() ?? Vec.new<u8>()) }
+        })
+        match move popped {
+            .Some(bytes) => bytes,
+            .None => fail warpwire.usb.Error.Closed,
+        }
+    }
+
+    fn cancel() fails { warpwire.usb.Error } {}
+}
+
+test "reads storage ids through the data phase" {
+    let payload = u32_list_payload([0x00010001u32, 0x00010002u32])
+    let data = data_bytes(op_get_storage_ids, 2, payload.view_of())
+    let done = response_bytes(response_ok, 2, [])
+    let state = std.sync.Shared.new_mutex<ScriptState>(ScriptState { reads: [done, data] })
+    defer std.sync.Shared.release_mutex<ScriptState>(move state)
+    provide { ScriptedLink(state) } {
+        let ids = get_storage_ids(2)?
+        assert ids.len() == 2u64
+        assert ids[0] == 0x00010001u32
+        assert ids[1] == 0x00010002u32
+    }
+}
+
+test "reads object handles for a storage folder" {
+    let payload = u32_list_payload([0x00000011u32, 0x00000012u32, 0x00000013u32])
+    let data = data_bytes(op_get_object_handles, 3, payload.view_of())
+    let done = response_bytes(response_ok, 3, [])
+    let state = std.sync.Shared.new_mutex<ScriptState>(ScriptState { reads: [done, data] })
+    defer std.sync.Shared.release_mutex<ScriptState>(move state)
+    provide { ScriptedLink(state) } {
+        let ids = get_object_handles(3, 0x00010001u32, 0u16, 0xffffffffu32)?
+        assert ids.len() == 3u64
+        assert ids[0] == 0x00000011u32
+        assert ids[2] == 0x00000013u32
+    }
+    let writes = std.sync.Shared.with_mutex<ScriptState, u64>(state, |mut st: ScriptState| -> u64 { st.writes })
+    assert writes == 1u64
+}

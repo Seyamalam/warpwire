@@ -13,10 +13,12 @@ pub const op_get_object_handles: u16 = 0x1007u16
 
 pub const response_ok: u16 = 0x2001u16
 
+@derive(Copy)
 pub enum Error {
     ShortContainer
     BadLength
     BadType
+    Transport
     OperationFailed { code: u16 }
 }
 
@@ -26,4 +28,134 @@ pub struct ContainerHead {
     pub kind: u16 = 0
     pub code: u16 = 0
     pub tx: u32 = 0
+}
+
+pub struct Response {
+    pub code: u16
+    pub tx: u32
+    pub params: Vec<u32>
+}
+
+/// Encodes one MTP command container. The transaction ID is caller-owned because
+/// events use the reserved ID zero and must never be confused with operation replies.
+pub fn encode_command(code: u16, tx: u32, params: [u32]) -> Vec<u8> {
+    let len = 12u32 + params.len().to_u32() * 4u32
+    let out = std.bytes.Bytes.with_capacity(len.to_u64())
+    out.push_u32_le(len)
+    out.push_u16_le(container_command)
+    out.push_u16_le(code)
+    out.push_u32_le(tx)
+    for p in params { out.push_u32_le(p) }
+    out.into_vec()
+}
+
+pub fn decode_head(bytes: [u8]) -> ContainerHead fails { Error } {
+    if bytes.len() < 12u64 { fail Error.ShortContainer }
+    let len = std.bytes.load_u32_le(bytes, 0)
+    if len < 12u32 || len.to_u64() > bytes.len() { fail Error.BadLength }
+    ContainerHead {
+        len,
+        kind: std.bytes.load_u16_le(bytes, 4),
+        code: std.bytes.load_u16_le(bytes, 6),
+        tx: std.bytes.load_u32_le(bytes, 8),
+    }
+}
+
+pub fn decode_response(bytes: [u8]) -> Response fails { Error } {
+    let head = decode_head(bytes)?
+    if head.kind != container_response { fail Error.BadType }
+    if ((head.len - 12u32) % 4u32) != 0u32 { fail Error.BadLength }
+    let params: Vec<u32> = []
+    let at: u64 = 12u64
+    while at < head.len.to_u64() {
+        params.push(std.bytes.load_u32_le(bytes, at))
+        at += 4u64
+    }
+    Response { code: head.code, tx: head.tx, params }
+}
+
+/// Runs one MTP operation that has no data phase: write the command container, read one
+/// response container, and require the same transaction id plus `response_ok`.
+pub fn transact(code: u16, tx: u32, params: [u32]) -> Response needs { warpwire.usb.Link } fails { Error } {
+    let command = encode_command(code, tx, params)
+    try {
+        warpwire.usb.Link.write(command.view_of())?
+    } catch {
+        _ => fail Error.Transport,
+    }
+    let raw = try {
+        warpwire.usb.Link.read(4096)?
+    } catch {
+        _ => fail Error.Transport,
+    }
+    let r = decode_response(raw.view_of())?
+    if r.tx != tx { fail Error.BadType }
+    if r.code != response_ok { fail Error.OperationFailed { code: r.code } }
+    r
+}
+
+fn read_link() -> Vec<u8> needs { warpwire.usb.Link } fails { Error } {
+    try {
+        warpwire.usb.Link.read(1024 * 1024)?
+    } catch {
+        _ => fail Error.Transport,
+    }
+}
+
+fn validate_response(raw: [u8], tx: u32) -> Response fails { Error } {
+    let r = decode_response(raw)?
+    if r.tx != tx { fail Error.BadType }
+    if r.code != response_ok { fail Error.OperationFailed { code: r.code } }
+    r
+}
+
+/// Runs one data-in operation and returns the data payload without its 12-byte
+/// container header. The first reply may legally be an error response instead of data.
+pub fn transact_data_in(code: u16, tx: u32, params: [u32]) -> Vec<u8> needs { warpwire.usb.Link } fails { Error } {
+    let command = encode_command(code, tx, params)
+    try {
+        warpwire.usb.Link.write(command.view_of())?
+    } catch {
+        _ => fail Error.Transport,
+    }
+
+    let data_raw = read_link()?
+    let data_head = decode_head(data_raw.view_of())?
+    if data_head.tx != tx { fail Error.BadType }
+    if data_head.kind == container_response {
+        validate_response(data_raw.view_of(), tx)?
+        fail Error.BadType
+    }
+    if data_head.kind != container_data || data_head.code != code { fail Error.BadType }
+
+    let payload = data_raw.slice(12u64, data_head.len.to_u64())
+    let response_raw = read_link()?
+    validate_response(response_raw.view_of(), tx)?
+    payload
+}
+
+/// Decodes MTP's standard `uint32 count followed by count uint32 values` array.
+pub fn decode_u32_list(payload: [u8]) -> Vec<u32> fails { Error } {
+    if payload.len() < 4u64 { fail Error.BadLength }
+    let count = std.bytes.load_u32_le(payload, 0).to_u64()
+    if payload.len() != 4u64 + count * 4u64 { fail Error.BadLength }
+    let out = Vec.with_capacity<u32>(count)
+    let at: u64 = 4u64
+    while at < payload.len() {
+        out.push(std.bytes.load_u32_le(payload, at))
+        at += 4u64
+    }
+    out
+}
+
+pub fn get_storage_ids(tx: u32) -> Vec<u32> needs { warpwire.usb.Link } fails { Error } {
+    let payload = transact_data_in(op_get_storage_ids, tx, [])?
+    decode_u32_list(payload.view_of())?
+}
+
+/// Reads object handles under `parent`. Pass format code zero to request every format;
+/// `0xffffffff` is MTP's wireless-parent sentinel used for a storage root.
+pub fn get_object_handles(tx: u32, storage: u32, format: u16, parent: u32) -> Vec<u32> needs { warpwire.usb.Link } fails { Error } {
+    let payload = transact_data_in(op_get_object_handles, tx, [storage, format.to_u32(), parent])?
+    decode_u32_list(payload.view_of())?
 }
