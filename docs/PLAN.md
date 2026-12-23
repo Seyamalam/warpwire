@@ -13,7 +13,7 @@
 - [x] encode and decode MTP containers;
 - [x] implement operation/response sequencing over a fake link;
 - [x] implement OpenSession, CloseSession, GetStorageIDs;
-- [ ] implement GetDeviceInfo decoding;
+- [x] implement GetDeviceInfo decoding;
 - [x] implement object handle enumeration and compact object metadata;
 - [x] implement GetObject and SendObject streaming shape;
 - [ ] benchmark codec allocation behavior.
@@ -34,7 +34,7 @@
 - [x] detect attached Android device class/interface;
 - [x] open MTP session;
 - [x] read storage identifiers;
-- [ ] read device identity and storage descriptions;
+- [x] read device identity and storage descriptions;
 - [x] list root objects;
 - [x] implement one-file download;
 - [x] implement one-file upload;

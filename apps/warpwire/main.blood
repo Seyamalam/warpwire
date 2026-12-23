@@ -27,6 +27,10 @@ struct ScanReport {
     parent: u32
     storage: u32
     storages: u64
+    device_name: str
+    storage_name: str
+    storage_capacity: u64
+    storage_free: u64
     status: str
     detail: str
     entries: Vec<warpwire.core.FileEntry>
@@ -39,6 +43,10 @@ struct ShellState {
     storage: u32 = 0u32
     back_stack: Vec<u32> = []
     storages: u64 = 0
+    device_name: str = "No device"
+    storage_name: str = "No storage"
+    storage_capacity: u64 = 0
+    storage_free: u64 = 0
     status: str = "Waiting for a wired Android device"
     detail: str = "Connect the phone by USB, unlock it, then scan."
     entries: Vec<warpwire.core.FileEntry> = []
@@ -54,6 +62,10 @@ fn report(move status: str, move detail: str, parent: u32) -> ScanReport {
         parent,
         storage: 0u32
         storages: 0
+        device_name: "No device"
+        storage_name: "No storage"
+        storage_capacity: 0u64
+        storage_free: 0u64
         status,
         detail,
         entries: [],
@@ -77,6 +89,17 @@ fn scan_device(parent: u32) -> ScanReport needs { warpwire.usb.macos.Shim } {
 
     provide { warpwire.usb.macos.DeviceLink(move device) } {
         let tx: u32 = 1u32
+        let device_result: Result<warpwire.mtp.DeviceInfo, warpwire.mtp.Error> = try {
+            .Ok(warpwire.mtp.get_device_info(tx)?)
+        } catch {
+            e => .Err(e)
+        }
+        let device_name = match move device_result {
+            .Ok(info) => info.display_name(),
+            .Err(_) => "MTP device",
+        }
+
+        tx += 1u32
         let session_result: Result<warpwire.mtp.Response, warpwire.mtp.Error> = try {
             .Ok(warpwire.mtp.transact(warpwire.mtp.op_open_session, tx, [1u32])?)
         } catch {
@@ -100,8 +123,26 @@ fn scan_device(parent: u32) -> ScanReport needs { warpwire.usb.macos.Shim } {
             return report("No MTP storage exposed", "The phone opened a session but reported zero storage targets.", parent)
         }
 
-        tx += 1u32
         let storage = storages[0]
+        tx += 1u32
+        let storage_info_result: Result<warpwire.mtp.StorageInfo, warpwire.mtp.Error> = try {
+            .Ok(warpwire.mtp.get_storage_info(tx, storage)?)
+        } catch {
+            e => .Err(e)
+        }
+        let storage_name = "MTP storage"
+        let storage_capacity: u64 = 0u64
+        let storage_free: u64 = 0u64
+        match move storage_info_result {
+            .Ok(info) => {
+                if !info.description.is_empty() { storage_name = move info.description }
+                storage_capacity = info.max_capacity
+                storage_free = info.free_space
+            }
+            .Err(_) => {}
+        }
+
+        tx += 1u32
         let handles_result: Result<Vec<u32>, warpwire.mtp.Error> = try {
             .Ok(warpwire.mtp.get_object_handles(tx, storage, 0u16, parent)?)
         } catch {
@@ -133,13 +174,18 @@ fn scan_device(parent: u32) -> ScanReport needs { warpwire.usb.macos.Shim } {
 
         tx += 1u32
         let _ = warpwire.mtp.transact(warpwire.mtp.op_close_session, tx, []) ?? warpwire.mtp.Response { code: 0u16, tx: 0u32, params: [] }
+        let place = if parent == 0xffffffffu32 { "storage root" } else { "folder" }
         ScanReport {
             connected: true
             parent,
             storage,
             storages: storages.len()
+            device_name: move device_name,
+            storage_name: move storage_name,
+            storage_capacity,
+            storage_free,
             status: "Connected"
-            detail: "${handles.len()} object(s) at the first storage root; showing ${entries.len()}."
+            detail: "${handles.len()} object(s) in this $place; showing ${entries.len()}."
             entries: move entries,
         }
     }
@@ -349,6 +395,10 @@ fn draw(s: ShellState, mut v: ui.View<Msg>) {
             v.text("status", s.status, ui.StyleId.none())
             v.text("detail", s.detail, muted)
             v.text("storages", "${s.storages} storage target(s)", muted)
+            if s.connected {
+                v.text("device-name", s.device_name, muted)
+                v.text("storage-name", "${s.storage_name} — ${warpwire.core.format_size(s.storage_free)} free of ${warpwire.core.format_size(s.storage_capacity)}", muted)
+            }
         }
 
         v.col("transfer-card", ui.Box { gap: 6.0, style: card }) { mut v =>
@@ -393,12 +443,16 @@ fn draw(s: ShellState, mut v: ui.View<Msg>) {
 }
 
 fn apply_report(mut s: ShellState, move report: ScanReport) {
-    let ScanReport { connected, parent, storage, storages, status, detail, entries } = move report
+    let ScanReport { connected, parent, storage, storages, device_name, storage_name, storage_capacity, storage_free, status, detail, entries } = move report
     s.connected = connected
     s.scanning = false
     s.current_parent = parent
     s.storage = storage
     s.storages = storages
+    s.device_name = move device_name
+    s.storage_name = move storage_name
+    s.storage_capacity = storage_capacity
+    s.storage_free = storage_free
     s.status = move status
     s.detail = move detail
     s.entries = move entries

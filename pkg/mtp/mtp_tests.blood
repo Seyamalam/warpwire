@@ -137,10 +137,51 @@ test "reads object handles for a storage folder" {
 }
 
 fn push_mtp_text(mut out: std.bytes.Bytes, text: str) {
+    if text.is_empty() {
+        out.push_byte(0u8)
+        return
+    }
     let units = std.utf16.utf8_to_utf16(text)
     out.push_byte((units.len() + 1u64).to_u8())
     for unit in units { out.push_u16_le(unit) }
     out.push_u16_le(0u16)
+}
+
+fn push_u16_array(mut out: std.bytes.Bytes, xs: [u16]) {
+    out.push_u32_le(xs.len().to_u32())
+    for x in xs { out.push_u16_le(x) }
+}
+
+fn device_info_payload() -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_u16_le(100u16)
+    out.push_u32_le(6u32)
+    out.push_u16_le(1u16)
+    push_mtp_text(mut out, "microsoft.com: 1.0;")
+    out.push_u16_le(0u16)
+    push_u16_array(mut out, [op_open_session, op_get_device_info, op_get_object, op_send_object])
+    push_u16_array(mut out, [0x4002u16])
+    push_u16_array(mut out, [])
+    push_u16_array(mut out, [])
+    push_u16_array(mut out, [object_format_undefined])
+    push_mtp_text(mut out, "Google")
+    push_mtp_text(mut out, "Pixel 8")
+    push_mtp_text(mut out, "1.0")
+    push_mtp_text(mut out, "SERIAL42")
+    out.into_vec()
+}
+
+fn storage_info_payload() -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_u16_le(3u16)
+    out.push_u16_le(2u16)
+    out.push_u16_le(0u16)
+    out.push_u64_le(128u64 * 1024u64 * 1024u64 * 1024u64)
+    out.push_u64_le(64u64 * 1024u64 * 1024u64 * 1024u64)
+    out.push_u32_le(1000u32)
+    push_mtp_text(mut out, "Internal storage")
+    push_mtp_text(mut out, "PHONE")
+    out.into_vec()
 }
 
 fn object_info_payload(storage: u32, format: u16, size: u32, parent: u32, association_type: u16, name: str) -> Vec<u8> {
@@ -292,4 +333,35 @@ test "streams send-object payload through a reusable producer buffer" {
         assembled.into_vec() == payload
     })
     assert seen
+}
+
+test "reads device identity and capability metadata" {
+    let payload = device_info_payload()
+    let data = data_bytes(op_get_device_info, 12, payload.view_of())
+    let done = response_bytes(response_ok, 12, [])
+    let state = std.sync.Shared.new_mutex<ScriptState>(ScriptState { reads: [done, data] })
+    defer std.sync.Shared.release_mutex<ScriptState>(move state)
+    provide { ScriptedLink(state) } {
+        let info = get_device_info(12)?
+        assert info.standard_version == 100u16
+        assert info.display_name() == "Google Pixel 8"
+        assert info.operations.len() == 4u64
+        assert info.events.len() == 1u64
+        assert info.serial_number == "SERIAL42"
+    }
+}
+
+test "reads storage capacity and description metadata" {
+    let payload = storage_info_payload()
+    let data = data_bytes(op_get_storage_info, 13, payload.view_of())
+    let done = response_bytes(response_ok, 13, [])
+    let state = std.sync.Shared.new_mutex<ScriptState>(ScriptState { reads: [done, data] })
+    defer std.sync.Shared.release_mutex<ScriptState>(move state)
+    provide { ScriptedLink(state) } {
+        let info = get_storage_info(13, 0x00010001u32)?
+        assert info.max_capacity == 128u64 * 1024u64 * 1024u64 * 1024u64
+        assert info.free_space == 64u64 * 1024u64 * 1024u64 * 1024u64
+        assert info.description == "Internal storage"
+        assert info.volume_identifier == "PHONE"
+    }
 }

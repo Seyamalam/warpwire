@@ -9,6 +9,7 @@ pub const op_open_session: u16 = 0x1002u16
 pub const op_close_session: u16 = 0x1003u16
 pub const op_get_device_info: u16 = 0x1001u16
 pub const op_get_storage_ids: u16 = 0x1004u16
+pub const op_get_storage_info: u16 = 0x1005u16
 pub const op_get_object_handles: u16 = 0x1007u16
 pub const op_get_object_info: u16 = 0x1008u16
 pub const op_get_object: u16 = 0x1009u16
@@ -355,6 +356,135 @@ pub fn decode_object_info(payload: [u8]) -> ObjectInfo fails { Error } {
         capture_date: move capture_date,
         modified_date: move modified_date,
     }
+}
+
+fn ensure_available(payload: [u8], at: u64, needed: u64) fails { Error } {
+    if at > payload.len() || needed > payload.len() - at { fail Error.BadLength }
+}
+
+fn read_u16_array(payload: [u8], at: u64) -> (Vec<u16>, u64) fails { Error } {
+    ensure_available(payload, at, 4u64)?
+    let count = std.bytes.load_u32_le(payload, at).to_u64()
+    let bytes = count * 2u64
+    let start = at + 4u64
+    ensure_available(payload, start, bytes)?
+    let out = Vec.with_capacity<u16>(count)
+    for i in 0..count {
+        out.push(std.bytes.load_u16_le(payload, start + i * 2u64))
+    }
+    (out, start + bytes)
+}
+
+/// Device identity and capability metadata returned by GetDeviceInfo. The operation
+/// arrays stay numeric for now; Warpwire only surfaces identity while the protocol
+/// engine uses the operation list later for feature gating.
+pub struct DeviceInfo {
+    pub standard_version: u16
+    pub vendor_extension_id: u32
+    pub vendor_extension_version: u16
+    pub vendor_extension_desc: str
+    pub functional_mode: u16
+    pub operations: Vec<u16>
+    pub events: Vec<u16>
+    pub device_properties: Vec<u16>
+    pub capture_formats: Vec<u16>
+    pub image_formats: Vec<u16>
+    pub manufacturer: str
+    pub model: str
+    pub device_version: str
+    pub serial_number: str
+}
+
+pub fn DeviceInfo.display_name(info: DeviceInfo) -> str {
+    if info.model.is_empty() { return "MTP device" }
+    if info.manufacturer.is_empty() { return info.model.clone() }
+    "${info.manufacturer} ${info.model}"
+}
+
+pub fn decode_device_info(payload: [u8]) -> DeviceInfo fails { Error } {
+    ensure_available(payload, 0u64, 8u64)?
+    let vendor_read = read_mtp_string(payload, 8u64)?
+    let (vendor_extension_desc, mode_at) = move vendor_read
+    ensure_available(payload, mode_at, 2u64)?
+    let functional_mode = std.bytes.load_u16_le(payload, mode_at)
+    let arrays_at = mode_at + 2u64
+
+    let operations_read = read_u16_array(payload, arrays_at)?
+    let (operations, events_at) = move operations_read
+    let events_read = read_u16_array(payload, events_at)?
+    let (events, properties_at) = move events_read
+    let properties_read = read_u16_array(payload, properties_at)?
+    let (device_properties, capture_at) = move properties_read
+    let capture_read = read_u16_array(payload, capture_at)?
+    let (capture_formats, image_at) = move capture_read
+    let image_read = read_u16_array(payload, image_at)?
+    let (image_formats, manufacturer_at) = move image_read
+
+    let manufacturer_read = read_mtp_string(payload, manufacturer_at)?
+    let (manufacturer, model_at) = move manufacturer_read
+    let model_read = read_mtp_string(payload, model_at)?
+    let (model, version_at) = move model_read
+    let version_read = read_mtp_string(payload, version_at)?
+    let (device_version, serial_at) = move version_read
+    let serial_read = read_mtp_string(payload, serial_at)?
+    let (serial_number, _) = move serial_read
+
+    DeviceInfo {
+        standard_version: std.bytes.load_u16_le(payload, 0u64),
+        vendor_extension_id: std.bytes.load_u32_le(payload, 2u64),
+        vendor_extension_version: std.bytes.load_u16_le(payload, 6u64),
+        vendor_extension_desc: move vendor_extension_desc,
+        functional_mode,
+        operations: move operations,
+        events: move events,
+        device_properties: move device_properties,
+        capture_formats: move capture_formats,
+        image_formats: move image_formats,
+        manufacturer: move manufacturer,
+        model: move model,
+        device_version: move device_version,
+        serial_number: move serial_number,
+    }
+}
+
+pub fn get_device_info(tx: u32) -> DeviceInfo needs { warpwire.usb.Link } fails { Error } {
+    let payload = transact_data_in(op_get_device_info, tx, [])?
+    decode_device_info(payload.view_of())?
+}
+
+/// Capacity, free-space, and naming metadata for one MTP storage target.
+pub struct StorageInfo {
+    pub storage_type: u16
+    pub filesystem_type: u16
+    pub access_capability: u16
+    pub max_capacity: u64
+    pub free_space: u64
+    pub free_objects: u32
+    pub description: str
+    pub volume_identifier: str
+}
+
+pub fn decode_storage_info(payload: [u8]) -> StorageInfo fails { Error } {
+    ensure_available(payload, 0u64, 26u64)?
+    let description_read = read_mtp_string(payload, 26u64)?
+    let (description, volume_at) = move description_read
+    let volume_read = read_mtp_string(payload, volume_at)?
+    let (volume_identifier, _) = move volume_read
+    StorageInfo {
+        storage_type: std.bytes.load_u16_le(payload, 0u64),
+        filesystem_type: std.bytes.load_u16_le(payload, 2u64),
+        access_capability: std.bytes.load_u16_le(payload, 4u64),
+        max_capacity: std.bytes.load_u64_le(payload, 6u64),
+        free_space: std.bytes.load_u64_le(payload, 14u64),
+        free_objects: std.bytes.load_u32_le(payload, 22u64),
+        description: move description,
+        volume_identifier: move volume_identifier,
+    }
+}
+
+pub fn get_storage_info(tx: u32, storage: u32) -> StorageInfo needs { warpwire.usb.Link } fails { Error } {
+    let payload = transact_data_in(op_get_storage_info, tx, [storage])?
+    decode_storage_info(payload.view_of())?
 }
 
 pub fn get_object_info(tx: u32, handle: u32) -> ObjectInfo needs { warpwire.usb.Link } fails { Error } {
