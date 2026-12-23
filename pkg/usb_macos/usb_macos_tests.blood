@@ -1,0 +1,7 @@
+namespace warpwire.usb.macos
+
+test "native shim links" {
+    provide { Shim } {
+        assert shim_version() == 1u32
+    }
+}

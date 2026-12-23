@@ -1,0 +1,14 @@
+Package {
+    name: "warpwire.usb.macos"
+    version: "0.1.0"
+    deps: [Dep { name: "warpwire.usb" }]
+    ffi: Ffi {
+        symbols: ["warpwire_usb_*"]
+        macos: Link {
+            c_sources: ["warpwire_usb.c"]
+            include_dirs: ["."]
+            c_flags: ["-std=c23"]
+            frameworks: ["IOKit", "CoreFoundation"]
+        }
+    }
+}

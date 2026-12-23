@@ -1,0 +1,27 @@
+namespace warpwire.core
+
+pub enum TransferDirection {
+    Pull
+    Push
+}
+
+@derive(Copy, Eq)
+pub enum TransferState {
+    Queued
+    Running
+    Cancelled
+    Failed
+    Done
+}
+
+@derive(Copy)
+pub struct TransferProgress {
+    pub bytes_done: u64 = 0
+    pub bytes_total: u64 = 0
+    pub state: TransferState = TransferState.Queued
+}
+
+pub fn percent(p: TransferProgress) -> u64 {
+    if p.bytes_total == 0u64 { return 0u64 }
+    std.num.min(100u64, (p.bytes_done * 100u64) / p.bytes_total)
+}

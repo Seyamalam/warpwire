@@ -1,0 +1,9 @@
+namespace warpwire.usb.macos
+
+extern service Shim {
+    fn version() -> u32 = "warpwire_usb_shim_version"
+}
+
+pub fn shim_version() -> u32 needs { Shim } {
+    Shim.version()
+}

@@ -1,0 +1,23 @@
+# Blood compiler/cache output
+.blood/
+
+# Local reference checkout of the Blood compiler; not part of Warpwire.
+/blood/
+
+# Native build output
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+*.dylib
+*.a
+/build/
+/dist/
+
+# Local machine noise
+.DS_Store
+
+/.devin/skills/blood/

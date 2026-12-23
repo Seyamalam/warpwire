@@ -1,0 +1,9 @@
+namespace warpwire.core
+
+test "progress percent is zero when total is unknown" {
+    assert percent(TransferProgress { bytes_done: 10, bytes_total: 0 }) == 0u64
+}
+
+test "progress percent uses byte ratio" {
+    assert percent(TransferProgress { bytes_done: 25, bytes_total: 100 }) == 25u64
+}

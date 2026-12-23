@@ -1,0 +1,9 @@
+Workspace {
+    members: [
+        "apps/warpwire",
+        "pkg/core",
+        "pkg/mtp",
+        "pkg/usb",
+        "pkg/usb_macos",
+    ]
+}

@@ -1,0 +1,29 @@
+namespace warpwire.mtp
+
+pub const container_command: u16 = 1u16
+pub const container_data: u16 = 2u16
+pub const container_response: u16 = 3u16
+pub const container_event: u16 = 4u16
+
+pub const op_open_session: u16 = 0x1002u16
+pub const op_close_session: u16 = 0x1003u16
+pub const op_get_device_info: u16 = 0x1001u16
+pub const op_get_storage_ids: u16 = 0x1004u16
+pub const op_get_object_handles: u16 = 0x1007u16
+
+pub const response_ok: u16 = 0x2001u16
+
+pub enum Error {
+    ShortContainer
+    BadLength
+    BadType
+    OperationFailed { code: u16 }
+}
+
+@derive(Copy)
+pub struct ContainerHead {
+    pub len: u32 = 0
+    pub kind: u16 = 0
+    pub code: u16 = 0
+    pub tx: u32 = 0
+}
